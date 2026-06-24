@@ -1,6 +1,15 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
-import { Cog, FlaskConical, History, Info, Sparkles, Cpu, Mic } from "lucide-react";
+import {
+  Cog,
+  FlaskConical,
+  History,
+  Info,
+  Sparkles,
+  Cpu,
+  Mic,
+  ListTodo,
+} from "lucide-react";
 import SitRepTextLogo from "./icons/SitRepTextLogo";
 import { useSettings } from "../hooks/useSettings";
 import {
@@ -11,6 +20,7 @@ import {
   AboutSettings,
   PostProcessingSettings,
   ModelsSettings,
+  TasksSettings,
 } from "./settings";
 
 export type SidebarSection = keyof typeof SECTIONS_CONFIG;
@@ -60,6 +70,12 @@ export const SECTIONS_CONFIG = {
     icon: Sparkles,
     component: PostProcessingSettings,
     enabled: (settings) => settings?.post_process_enabled ?? false,
+  },
+  tasks: {
+    labelKey: "sidebar.tasks",
+    icon: ListTodo,
+    component: TasksSettings,
+    enabled: (settings) => settings?.tasks_enabled ?? false,
   },
   debug: {
     labelKey: "sidebar.debug",

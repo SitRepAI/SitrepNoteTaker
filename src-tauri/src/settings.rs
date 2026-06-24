@@ -401,6 +401,16 @@ pub struct AppSettings {
     pub post_process_prompts: Vec<LLMPrompt>,
     #[serde(default)]
     pub post_process_selected_prompt_id: Option<String>,
+    // --- Task extraction from transcripts (local LLM) ---
+    #[serde(default = "default_tasks_enabled")]
+    pub tasks_enabled: bool,
+    /// Id of the selected local LLM model (a `ModelKind::Llm` model).
+    #[serde(default)]
+    pub tasks_llm_model_id: Option<String>,
+    #[serde(default = "default_task_prompts")]
+    pub task_prompts: Vec<LLMPrompt>,
+    #[serde(default)]
+    pub task_selected_prompt_id: Option<String>,
     #[serde(default)]
     pub mute_while_recording: bool,
     #[serde(default)]
@@ -646,6 +656,28 @@ fn default_post_process_prompts() -> Vec<LLMPrompt> {
     }]
 }
 
+fn default_tasks_enabled() -> bool {
+    false
+}
+
+fn default_task_prompts() -> Vec<LLMPrompt> {
+    vec![LLMPrompt {
+        id: "default_extract_tasks".to_string(),
+        name: "Extract Tasks".to_string(),
+        prompt: crate::tasks::DEFAULT_TASK_PROMPT.to_string(),
+    }]
+}
+
+/// Backfill task defaults for users whose settings predate this feature, so
+/// there is always at least one task prompt to select.
+fn ensure_task_defaults(settings: &mut AppSettings) -> bool {
+    if settings.task_prompts.is_empty() {
+        settings.task_prompts = default_task_prompts();
+        return true;
+    }
+    false
+}
+
 fn default_whisper_gpu_device() -> i32 {
     -1 // auto
 }
@@ -799,6 +831,10 @@ pub fn get_default_settings() -> AppSettings {
         post_process_models: default_post_process_models(),
         post_process_prompts: default_post_process_prompts(),
         post_process_selected_prompt_id: None,
+        tasks_enabled: default_tasks_enabled(),
+        tasks_llm_model_id: None,
+        task_prompts: default_task_prompts(),
+        task_selected_prompt_id: None,
         mute_while_recording: false,
         append_trailing_space: false,
         app_language: default_app_language(),
@@ -884,7 +920,7 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
         default_settings
     };
 
-    if ensure_post_process_defaults(&mut settings) {
+    if ensure_post_process_defaults(&mut settings) | ensure_task_defaults(&mut settings) {
         store.set("settings", serde_json::to_value(&settings).unwrap());
     }
 
@@ -908,7 +944,7 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
         default_settings
     };
 
-    if ensure_post_process_defaults(&mut settings) {
+    if ensure_post_process_defaults(&mut settings) | ensure_task_defaults(&mut settings) {
         store.set("settings", serde_json::to_value(&settings).unwrap());
     }
 

@@ -1,6 +1,8 @@
+use crate::managers::llm::LlmManager;
 use crate::managers::model::{ModelInfo, ModelManager};
 use crate::managers::transcription::{ModelStateEvent, TranscriptionManager};
 use crate::settings::{get_settings, write_settings, ModelUnloadTimeout};
+use crate::tasks::{parse_tasks, task_json_schema, TaskItem, DEFAULT_TASK_PROMPT};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -51,7 +53,7 @@ pub async fn delete_model(
     transcription_manager: State<'_, Arc<TranscriptionManager>>,
     model_id: String,
 ) -> Result<(), String> {
-    // If deleting the active model, unload it and clear the setting
+    // If deleting the active transcription model, unload it and clear the setting
     let settings = get_settings(&app_handle);
     if settings.selected_model == model_id {
         transcription_manager
@@ -60,6 +62,17 @@ pub async fn delete_model(
 
         let mut settings = get_settings(&app_handle);
         settings.selected_model = String::new();
+        write_settings(&app_handle, settings);
+    }
+
+    // If deleting the active LLM model, unload it and clear the task setting.
+    let llm_manager = app_handle.state::<Arc<LlmManager>>();
+    if llm_manager.current_model_id().as_deref() == Some(model_id.as_str()) {
+        llm_manager.unload();
+    }
+    if settings.tasks_llm_model_id.as_deref() == Some(model_id.as_str()) {
+        let mut settings = get_settings(&app_handle);
+        settings.tasks_llm_model_id = None;
         write_settings(&app_handle, settings);
     }
 
@@ -218,4 +231,104 @@ pub async fn cancel_download(
     model_manager
         .cancel_download(&model_id)
         .map_err(|e| e.to_string())
+}
+
+// --- Local LLM models / task generation -----------------------------------
+
+/// List all local LLM models (used for task extraction). Separate from
+/// [`get_available_models`] so the voice model selector never shows LLMs.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_available_llm_models(
+    model_manager: State<'_, Arc<ModelManager>>,
+) -> Result<Vec<ModelInfo>, String> {
+    Ok(model_manager.get_available_llm_models())
+}
+
+/// Id of the LLM model currently loaded in memory (not the selected one), if any.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_llm_model_status(
+    llm_manager: State<'_, Arc<LlmManager>>,
+) -> Result<Option<String>, String> {
+    Ok(llm_manager.current_model_id())
+}
+
+/// Manually unload the LLM model to free memory.
+#[tauri::command]
+#[specta::specta]
+pub async fn unload_llm_model_manually(
+    llm_manager: State<'_, Arc<LlmManager>>,
+) -> Result<(), String> {
+    llm_manager.unload();
+    Ok(())
+}
+
+/// Extract a structured task list from a transcript using a local LLM.
+///
+/// `model_id`/`prompt_id` fall back to the persisted task settings when `None`.
+/// The heavy llama.cpp work runs on a blocking thread so the async runtime is
+/// never starved.
+#[tauri::command]
+#[specta::specta]
+pub async fn generate_tasks_from_transcript(
+    app_handle: AppHandle,
+    llm_manager: State<'_, Arc<LlmManager>>,
+    transcript: String,
+    prompt_id: Option<String>,
+    model_id: Option<String>,
+) -> Result<Vec<TaskItem>, String> {
+    if transcript.trim().is_empty() {
+        return Err("Transcript is empty".to_string());
+    }
+
+    let settings = get_settings(&app_handle);
+
+    // Resolve which LLM model to use.
+    let model_id = model_id
+        .or(settings.tasks_llm_model_id.clone())
+        .ok_or_else(|| "No task model selected. Choose one in Tasks settings.".to_string())?;
+
+    let model_info = app_handle
+        .state::<Arc<ModelManager>>()
+        .get_model_info(&model_id)
+        .ok_or_else(|| format!("Model not found: {}", model_id))?;
+    if !model_info.is_downloaded {
+        return Err(format!(
+            "Model '{}' is not downloaded yet.",
+            model_info.name
+        ));
+    }
+
+    // Resolve the prompt: explicit id -> selected id -> first prompt -> default.
+    let resolved_prompt_id = prompt_id.or(settings.task_selected_prompt_id.clone());
+    let prompt_template = resolved_prompt_id
+        .and_then(|id| {
+            settings
+                .task_prompts
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.prompt.clone())
+        })
+        .or_else(|| settings.task_prompts.first().map(|p| p.prompt.clone()))
+        .unwrap_or_else(|| DEFAULT_TASK_PROMPT.to_string());
+
+    // The transcript is sent separately, so drop the ${output} placeholder.
+    let system_prompt = prompt_template.replace("${output}", "").trim().to_string();
+    let schema = task_json_schema().to_string();
+
+    let manager = (*llm_manager).clone();
+    let raw = tokio::task::spawn_blocking(move || {
+        manager.generate(&model_id, &system_prompt, &transcript, &schema)
+    })
+    .await
+    .map_err(|e| format!("Task generation thread failed: {}", e))?
+    .map_err(|e| e.to_string())?;
+
+    // Free the model immediately if the user has opted into that.
+    if settings.model_unload_timeout == ModelUnloadTimeout::Immediately {
+        llm_manager.unload();
+    }
+
+    parse_tasks(&raw)
 }
