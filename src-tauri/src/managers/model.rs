@@ -29,6 +29,20 @@ pub enum EngineType {
     Cohere,
 }
 
+/// Distinguishes speech-to-text (voice) models from local LLM models.
+/// LLM models are downloaded and managed by the same [`ModelManager`] machinery
+/// but are loaded/run by [`crate::managers::llm::LlmManager`], never by the
+/// transcription engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub enum ModelKind {
+    Transcription,
+    Llm,
+}
+
+fn default_model_kind() -> ModelKind {
+    ModelKind::Transcription
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ModelInfo {
     pub id: String,
@@ -50,6 +64,8 @@ pub struct ModelInfo {
     pub supported_languages: Vec<String>, // Languages this model can transcribe
     pub supports_language_selection: bool, // Whether the user can explicitly pick a language
     pub is_custom: bool,            // Whether this is a user-provided custom model
+    #[serde(default = "default_model_kind")]
+    pub model_kind: ModelKind, // Transcription (voice) vs. local LLM model
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -147,6 +163,7 @@ impl ModelManager {
                 supported_languages: whisper_languages.clone(),
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -175,6 +192,7 @@ impl ModelManager {
                 supported_languages: whisper_languages.clone(),
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -202,6 +220,7 @@ impl ModelManager {
                 supported_languages: whisper_languages.clone(),
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -229,6 +248,7 @@ impl ModelManager {
                 supported_languages: whisper_languages.clone(),
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -257,6 +277,7 @@ impl ModelManager {
                 supported_languages: whisper_languages,
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -285,6 +306,7 @@ impl ModelManager {
                 supported_languages: vec!["en".to_string()],
                 supports_language_selection: false,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -322,6 +344,7 @@ impl ModelManager {
                 supported_languages: parakeet_v3_languages,
                 supports_language_selection: false,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -349,6 +372,7 @@ impl ModelManager {
                 supported_languages: vec!["en".to_string()],
                 supports_language_selection: false,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -378,6 +402,7 @@ impl ModelManager {
                 supported_languages: vec!["en".to_string()],
                 supports_language_selection: false,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -407,6 +432,7 @@ impl ModelManager {
                 supported_languages: vec!["en".to_string()],
                 supports_language_selection: false,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -436,6 +462,7 @@ impl ModelManager {
                 supported_languages: vec!["en".to_string()],
                 supports_language_selection: false,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -471,6 +498,7 @@ impl ModelManager {
                 supported_languages: sense_voice_languages,
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -501,6 +529,7 @@ impl ModelManager {
                 supported_languages: gigaam_languages,
                 supports_language_selection: false,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -535,6 +564,7 @@ impl ModelManager {
                 supported_languages: canary_flash_languages,
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -572,6 +602,7 @@ impl ModelManager {
                 supported_languages: canary_1b_languages,
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 
@@ -607,8 +638,148 @@ impl ModelManager {
                 supported_languages: cohere_languages,
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
+
+        // --- Local LLM models (used to extract tasks from transcripts) ---
+        // These run fully on-device via llama.cpp (see managers/llm.rs), NOT the
+        // transcription engine. They are single-file GGUF (is_directory = false)
+        // downloaded directly from Hugging Face. `engine_type` is unused for LLM
+        // models and is only set because the field is required; dispatch keys off
+        // `model_kind == Llm`. `supported_languages`/translation/`language_selection`
+        // are not meaningful for LLMs and are left empty/false.
+        {
+            #[allow(clippy::too_many_arguments)]
+            let mut add_llm = |id: &str,
+                               name: &str,
+                               description: &str,
+                               filename: &str,
+                               url: &str,
+                               sha256: &str,
+                               size_mb: u64,
+                               accuracy_score: f32,
+                               speed_score: f32,
+                               is_recommended: bool| {
+                available_models.insert(
+                    id.to_string(),
+                    ModelInfo {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        description: description.to_string(),
+                        filename: filename.to_string(),
+                        url: Some(url.to_string()),
+                        sha256: Some(sha256.to_string()),
+                        size_mb,
+                        is_downloaded: false,
+                        is_downloading: false,
+                        partial_size: 0,
+                        is_directory: false,
+                        engine_type: EngineType::Whisper, // unused for LLM models
+                        accuracy_score,
+                        speed_score,
+                        supports_translation: false,
+                        is_recommended,
+                        supported_languages: Vec::new(),
+                        supports_language_selection: false,
+                        is_custom: false,
+                        model_kind: ModelKind::Llm,
+                    },
+                );
+            };
+
+            // Qwen 2.5 (Alibaba) — strong general instruction-following
+            add_llm(
+                "qwen2.5-3b-instruct",
+                "Qwen 2.5 3B",
+                "Small, fast Qwen model. Good for task extraction on modest hardware.",
+                "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+                "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+                "9c9f56a391a3abbd5b89d0245bf6106081bcc3173119d4229235dd9d23253f94",
+                1840,
+                0.65,
+                0.85,
+                false,
+            );
+            add_llm(
+                "qwen2.5-7b-instruct",
+                "Qwen 2.5 7B",
+                "Balanced Qwen model. Recommended for accurate task extraction.",
+                "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+                "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+                "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423",
+                4466,
+                0.82,
+                0.55,
+                true,
+            );
+
+            // Google Gemma 2
+            add_llm(
+                "gemma-2-2b-it",
+                "Gemma 2 2B",
+                "Google's smallest Gemma 2 model. Very fast, low memory.",
+                "gemma-2-2b-it-Q4_K_M.gguf",
+                "https://huggingface.co/bartowski/gemma-2-2b-it-GGUF/resolve/main/gemma-2-2b-it-Q4_K_M.gguf",
+                "e0aee85060f168f0f2d8473d7ea41ce2f3230c1bc1374847505ea599288a7787",
+                1629,
+                0.62,
+                0.88,
+                false,
+            );
+            add_llm(
+                "gemma-2-9b-it",
+                "Gemma 2 9B",
+                "Google's larger Gemma 2 model. High accuracy, needs more memory.",
+                "gemma-2-9b-it-Q4_K_M.gguf",
+                "https://huggingface.co/bartowski/gemma-2-9b-it-GGUF/resolve/main/gemma-2-9b-it-Q4_K_M.gguf",
+                "13b2a7b4115bbd0900162edcebe476da1ba1fc24e718e8b40d32f6e300f56dfe",
+                5494,
+                0.85,
+                0.45,
+                false,
+            );
+
+            // DeepSeek R1 distilled (reasoning) — emits <think>…</think>, stripped before parse
+            add_llm(
+                "deepseek-r1-distill-qwen-1.5b",
+                "DeepSeek R1 1.5B",
+                "Tiny DeepSeek R1 reasoning model. Fastest, lowest memory.",
+                "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
+                "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
+                "1741e5b2d062b07acf048bf0d2c514dadf2a48f94e2b4aa0cfe069af3838ee2f",
+                1065,
+                0.55,
+                0.92,
+                false,
+            );
+            add_llm(
+                "deepseek-r1-distill-qwen-7b",
+                "DeepSeek R1 7B",
+                "DeepSeek R1 reasoning model. Strong at structured task breakdown.",
+                "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+                "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+                "731ece8d06dc7eda6f6572997feb9ee1258db0784827e642909d9b565641937b",
+                4466,
+                0.80,
+                0.50,
+                false,
+            );
+
+            // Mistral 7B (single standard size)
+            add_llm(
+                "mistral-7b-instruct-v0.3",
+                "Mistral 7B",
+                "Mistral's instruct model. Reliable general-purpose task extraction.",
+                "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+                "https://huggingface.co/bartowski/Mistral-7B-Instruct-v0.3-GGUF/resolve/main/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+                "1270d22c0fbb3d092fb725d4d96c457b7b687a5f5a715abe1e818da303e562b6",
+                4170,
+                0.78,
+                0.55,
+                false,
+            );
+        }
 
         // Auto-discover custom Whisper models (.bin files) in the models directory
         if let Err(e) = Self::discover_custom_whisper_models(&models_dir, &mut available_models) {
@@ -638,9 +809,25 @@ impl ModelManager {
         Ok(manager)
     }
 
+    /// All transcription (voice) models. The voice `ModelSelector` consumes this
+    /// and must never see LLM models, so LLM entries are filtered out here.
     pub fn get_available_models(&self) -> Vec<ModelInfo> {
         let models = self.available_models.lock().unwrap();
-        models.values().cloned().collect()
+        models
+            .values()
+            .filter(|m| m.model_kind == ModelKind::Transcription)
+            .cloned()
+            .collect()
+    }
+
+    /// All local LLM models (used for task generation from transcripts).
+    pub fn get_available_llm_models(&self) -> Vec<ModelInfo> {
+        let models = self.available_models.lock().unwrap();
+        models
+            .values()
+            .filter(|m| m.model_kind == ModelKind::Llm)
+            .cloned()
+            .collect()
     }
 
     pub fn get_model_info(&self, model_id: &str) -> Option<ModelInfo> {
@@ -795,7 +982,10 @@ impl ModelManager {
         if settings.selected_model.is_empty() {
             // Find the first available (downloaded) model
             let models = self.available_models.lock().unwrap();
-            if let Some(available_model) = models.values().find(|model| model.is_downloaded) {
+            if let Some(available_model) = models
+                .values()
+                .find(|model| model.is_downloaded && model.model_kind == ModelKind::Transcription)
+            {
                 info!(
                     "Auto-selecting model: {} ({})",
                     available_model.id, available_model.name
@@ -927,6 +1117,7 @@ impl ModelManager {
                     supported_languages: vec![],
                     supports_language_selection: true,
                     is_custom: true,
+                    model_kind: ModelKind::Transcription,
                 },
             );
         }
@@ -1520,6 +1711,7 @@ mod tests {
                 supported_languages: vec!["en".to_string()],
                 supports_language_selection: true,
                 is_custom: false,
+                model_kind: ModelKind::Transcription,
             },
         );
 

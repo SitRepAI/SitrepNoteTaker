@@ -33,6 +33,21 @@ pub async fn toggle_history_entry_saved(
         .map_err(|e| e.to_string())
 }
 
+/// Persist generated tasks (JSON-serialized `Vec<TaskItem>`) for a transcript.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_history_entry_tasks(
+    _app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+    tasks_json: Option<String>,
+) -> Result<(), String> {
+    history_manager
+        .set_entry_tasks(id, tasks_json)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn get_audio_file_path(

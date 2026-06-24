@@ -11,9 +11,11 @@ import {
   type HistoryUpdatePayload,
 } from "@/bindings";
 import { useOsType } from "@/hooks/useOsType";
+import { useSettings } from "@/hooks/useSettings";
 import { formatDateTime } from "@/utils/dateFormat";
 import { AudioPlayer } from "../../ui/AudioPlayer";
 import { Button } from "../../ui/Button";
+import { TaskListPanel } from "../tasks/TaskListPanel";
 
 const IconButton: React.FC<{
   onClick: () => void;
@@ -310,9 +312,11 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   retryTranscription,
 }) => {
   const { t, i18n } = useTranslation();
+  const { getSetting } = useSettings();
   const [showCopied, setShowCopied] = useState(false);
   const [retrying, setRetrying] = useState(false);
 
+  const tasksEnabled = getSetting("tasks_enabled") || false;
   const hasTranscription = entry.transcription_text.trim().length > 0;
 
   const handleLoadAudio = useCallback(
@@ -440,6 +444,10 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
       </p>
 
       <AudioPlayer onLoadRequest={handleLoadAudio} className="w-full" />
+
+      {tasksEnabled && hasTranscription && !retrying && (
+        <TaskListPanel entry={entry} />
+      )}
     </div>
   );
 };

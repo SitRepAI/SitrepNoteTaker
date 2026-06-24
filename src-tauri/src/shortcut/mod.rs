@@ -1155,3 +1155,99 @@ pub async fn get_available_accelerators() -> crate::managers::transcription::Ava
         .await
         .expect("get_available_accelerators panicked")
 }
+
+// --- Task extraction settings (local LLM) ---------------------------------
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_tasks_enabled_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.tasks_enabled = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_tasks_llm_model(app: AppHandle, model_id: Option<String>) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.tasks_llm_model_id = model_id;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn add_task_prompt(app: AppHandle, name: String, prompt: String) -> Result<LLMPrompt, String> {
+    let mut settings = settings::get_settings(&app);
+
+    let id = format!("task_prompt_{}", chrono::Utc::now().timestamp_millis());
+    let new_prompt = LLMPrompt {
+        id: id.clone(),
+        name,
+        prompt,
+    };
+
+    settings.task_prompts.push(new_prompt.clone());
+    settings::write_settings(&app, settings);
+
+    Ok(new_prompt)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn update_task_prompt(
+    app: AppHandle,
+    id: String,
+    name: String,
+    prompt: String,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+
+    if let Some(existing_prompt) = settings.task_prompts.iter_mut().find(|p| p.id == id) {
+        existing_prompt.name = name;
+        existing_prompt.prompt = prompt;
+        settings::write_settings(&app, settings);
+        Ok(())
+    } else {
+        Err(format!("Task prompt with id '{}' not found", id))
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn delete_task_prompt(app: AppHandle, id: String) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+
+    if settings.task_prompts.len() <= 1 {
+        return Err("Cannot delete the last task prompt".to_string());
+    }
+
+    let original_len = settings.task_prompts.len();
+    settings.task_prompts.retain(|p| p.id != id);
+
+    if settings.task_prompts.len() == original_len {
+        return Err(format!("Task prompt with id '{}' not found", id));
+    }
+
+    if settings.task_selected_prompt_id.as_ref() == Some(&id) {
+        settings.task_selected_prompt_id = settings.task_prompts.first().map(|p| p.id.clone());
+    }
+
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn set_task_selected_prompt(app: AppHandle, id: String) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+
+    if !settings.task_prompts.iter().any(|p| p.id == id) {
+        return Err(format!("Task prompt with id '{}' not found", id));
+    }
+
+    settings.task_selected_prompt_id = Some(id);
+    settings::write_settings(&app, settings);
+    Ok(())
+}

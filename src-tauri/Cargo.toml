@@ -70,6 +70,14 @@ tar = "0.4.44"
 flate2 = "1.0"
 sha2 = "0.10"
 transcribe-rs = { version = "0.3.8", features = ["whisper-cpp", "onnx"] }
+# Local on-device LLM inference (GGUF via llama.cpp). GPU backends are added
+# per-platform below, mirroring the transcribe-rs/whisper-cpp setup. The
+# `common` feature provides the JSON-schema-to-GBNF grammar API used to
+# constrain task-extraction output to valid JSON.
+llama-cpp-2 = { version = "0.1.150", default-features = false, features = [
+  "common",
+  "sampler",
+] }
 handy-keys = "0.2.4"
 ferrous-opencc = "0.2.3"
 clap = { version = "4", features = ["derive"] }
@@ -88,6 +96,11 @@ tauri-plugin-single-instance = "2.3.2"
 
 [target.'cfg(windows)'.dependencies]
 transcribe-rs = { version = "0.3.3", features = ["whisper-vulkan", "ort-directml"] }
+llama-cpp-2 = { version = "0.1.150", default-features = false, features = [
+  "common",
+  "sampler",
+  "vulkan",
+] }
 windows = { version = "0.61.3", features = [
   "Win32_Media_Audio_Endpoints",
   "Win32_System_Com_StructuredStorage",
@@ -100,11 +113,21 @@ winreg = "0.55"
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", branch = "v2.1" }
 transcribe-rs = { version = "0.3.3", features = ["whisper-metal"] }
+llama-cpp-2 = { version = "0.1.150", default-features = false, features = [
+  "common",
+  "sampler",
+  "metal",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
 gtk = "0.18"
 transcribe-rs = { version = "0.3.3", features = ["whisper-vulkan"] }
+llama-cpp-2 = { version = "0.1.150", default-features = false, features = [
+  "common",
+  "sampler",
+  "vulkan",
+] }
 
 [patch.crates-io]
 tauri-runtime = { git = "https://github.com/cjpais/tauri.git", branch = "handy-2.10.2" }
