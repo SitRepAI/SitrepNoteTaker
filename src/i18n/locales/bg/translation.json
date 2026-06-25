@@ -15,7 +15,8 @@
     "postProcessing": "Постобработка",
     "history": "История",
     "debug": "Отстраняване",
-    "about": "За приложението"
+    "about": "За приложението",
+    "tasks": "Tasks"
   },
   "onboarding": {
     "subtitle": "За да започнете, изберете модел за транскрипция",
@@ -536,6 +537,54 @@
           "description": "Високопроизводително изпълнение на автоматичния модел за разпознаване на реч Whisper на OpenAI",
           "details": "SitRep използва Whisper.cpp за бързо локално реч-към-текст. Благодарности на Georgi Gerganov и сътрудниците за отличната работа."
         }
+      }
+    },
+    "tasks": {
+      "title": "Tasks",
+      "description": "Extract a list of actionable tasks from a transcript using a local, on-device LLM.",
+      "enable": {
+        "label": "Tasks",
+        "description": "Extract action items from transcripts using a local LLM"
+      },
+      "model": {
+        "title": "Task Model",
+        "description": "Download and select the local LLM used to extract tasks. Larger models are more accurate but slower and use more memory.",
+        "yourModels": "Your Models",
+        "availableModels": "Available Models",
+        "deleteTitle": "Delete Model",
+        "deleteConfirm": "Delete {{modelName}}? You can download it again later."
+      },
+      "prompts": {
+        "title": "Prompt",
+        "selectedPrompt": {
+          "title": "Selected Prompt",
+          "description": "Select a template for extracting tasks or create a new one. Use ${output} to reference the transcript."
+        },
+        "noPrompts": "No prompts available",
+        "selectPrompt": "Select a prompt",
+        "createNew": "Create New Prompt",
+        "promptLabel": "Prompt Label",
+        "promptLabelPlaceholder": "Enter prompt name",
+        "promptInstructions": "Prompt Instructions",
+        "promptInstructionsPlaceholder": "Describe how to extract tasks from the transcript. Example: List the action items as JSON: ${output}",
+        "promptTip": "Tip: Use <code>${output}</code> to insert the transcript in your prompt.",
+        "updatePrompt": "Update Prompt",
+        "deletePrompt": "Delete Prompt",
+        "createPrompt": "Create Prompt",
+        "cancel": "Cancel",
+        "selectToEdit": "Select a prompt above to view and edit its details.",
+        "createFirst": "Click 'Create New Prompt' above to create your first task prompt."
+      },
+      "list": {
+        "heading": "Tasks",
+        "generate": "Generate tasks",
+        "regenerate": "Regenerate",
+        "generating": "Generating…",
+        "empty": "No tasks yet. Click Generate to extract tasks from this transcript.",
+        "copyAll": "Copy all",
+        "copied": "Copied",
+        "copyError": "Failed to copy tasks",
+        "noModel": "Select a task model in Tasks settings first."
       }
     }
   },

@@ -31,7 +31,9 @@ jobs:
       - name: Use mock TranscriptionManager (CI only)
         working-directory: src-tauri
         run: |
-          # Swap to mock adapter - avoids compiling whisper/Vulkan
+          # Swap to mock adapter - avoids compiling whisper/Vulkan.
+          # The LLM is a separate llama-server sidecar process (no native deps
+          # linked in), so it compiles fine here without mocking.
           cp src/managers/transcription_mock.rs src/managers/transcription.rs
           sed -i '/^transcribe-rs/d' Cargo.toml
 

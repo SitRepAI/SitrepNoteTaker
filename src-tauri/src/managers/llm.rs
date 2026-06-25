@@ -1,123 +1,131 @@
-//! Local on-device LLM inference (GGUF via llama.cpp).
+//! Local on-device LLM inference via a bundled `llama-server` sidecar.
 //!
-//! Mirrors [`crate::managers::transcription::TranscriptionManager`]: a single
-//! model is loaded lazily, kept warm, and unloaded after an idle timeout. Models
-//! are downloaded/managed by [`crate::managers::model::ModelManager`] (the same
-//! machinery used for voice models) and distinguished by
-//! [`crate::managers::model::ModelKind::Llm`].
-//!
-//! The engine is used to extract a structured task list from a transcript. Output
-//! is constrained to valid JSON with a GBNF grammar derived from a JSON schema, so
-//! parsing is reliable across model families.
+//! llama.cpp is NOT linked into the app: statically linking it alongside
+//! whisper.cpp produces duplicate `ggml`/`gguf` symbols (the two vendor their
+//! own copies of ggml). Instead we download the official prebuilt `llama-server`
+//! for the platform, run it as a local HTTP server, and talk to it over
+//! 127.0.0.1 using the OpenAI-compatible chat-completions API (reusing
+//! [`crate::llm_client`]). A single server is kept warm and shut down after the
+//! idle timeout, mirroring [`crate::managers::transcription::TranscriptionManager`].
 
 use crate::managers::model::ModelManager;
-use crate::settings::{get_settings, ModelUnloadTimeout, WhisperAcceleratorSetting};
+use crate::settings::{
+    get_settings, ModelUnloadTimeout, PostProcessProvider, WhisperAcceleratorSetting,
+};
 use anyhow::{anyhow, Result};
-use llama_cpp_2::context::params::LlamaContextParams;
-use llama_cpp_2::llama_backend::LlamaBackend;
-use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
-#[allow(deprecated)]
-use llama_cpp_2::model::Special;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
-use llama_cpp_2::sampling::LlamaSampler;
-use log::{debug, error, info, warn};
-use std::num::NonZeroU32;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use flate2::read::GzDecoder;
+use log::{debug, info};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::thread;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::AppHandle;
 
-/// Maximum context window. Capped further by the model's trained context length.
-const MAX_CONTEXT_TOKENS: u32 = 8192;
-/// Maximum number of tokens to generate for a task list.
-const MAX_OUTPUT_TOKENS: usize = 1536;
+/// Pinned llama.cpp release the `llama-server` binary is fetched from.
+const LLAMA_RELEASE_TAG: &str = "b9789";
+const SERVER_HOST: &str = "127.0.0.1";
+const SERVER_PORT: u16 = 47813;
+/// How long to wait for the server to load a model and report healthy.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// A loaded LLM model. The [`LlamaModel`] is owned and kept warm; a fresh
-/// [`llama_cpp_2::context::LlamaContext`] is created per generation (contexts
-/// borrow the model, so they cannot be stored alongside it).
-struct LoadedLlm {
+/// A running `llama-server` child process bound to a specific model.
+struct RunningServer {
     model_id: String,
-    model: LlamaModel,
-    template: LlamaChatTemplate,
+    child: Child,
 }
 
-/// Process-global llama.cpp backend. `LlamaBackend::init()` must run exactly once
-/// per process; subsequent model loads reuse it.
-fn global_backend() -> Result<&'static LlamaBackend> {
-    static BACKEND: OnceLock<std::result::Result<LlamaBackend, String>> = OnceLock::new();
-    BACKEND
-        .get_or_init(|| {
-            let mut backend = LlamaBackend::init().map_err(|e| e.to_string())?;
-            // llama.cpp logs are extremely verbose; silence them.
-            backend.void_logs();
-            Ok(backend)
-        })
-        .as_ref()
-        .map_err(|e| anyhow!("Failed to initialize llama.cpp backend: {}", e))
-}
-
-/// Number of GPU layers to offload, honoring the user's accelerator preference.
-/// `Cpu` forces CPU-only; otherwise offload everything (llama.cpp clamps to the
-/// number of layers the build/hardware actually supports).
-fn gpu_layers(app_handle: &AppHandle) -> u32 {
-    match get_settings(app_handle).whisper_accelerator {
-        WhisperAcceleratorSetting::Cpu => 0,
-        _ => u32::MAX,
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 #[derive(Clone)]
 pub struct LlmManager {
-    engine: Arc<Mutex<Option<LoadedLlm>>>,
+    server: Arc<Mutex<Option<RunningServer>>>,
     model_manager: Arc<ModelManager>,
     app_handle: AppHandle,
     last_activity: Arc<AtomicU64>,
     shutdown_signal: Arc<AtomicBool>,
 }
 
+/// Platform-specific `llama-server` release asset (filename suffix, is_zip).
+/// `None` on unsupported platforms — task generation is then unavailable.
+fn server_asset() -> Option<(&'static str, bool)> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return Some(("macos-arm64.tar.gz", false));
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        return Some(("macos-x64.tar.gz", false));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return Some(("ubuntu-vulkan-x64.tar.gz", false));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        return Some(("ubuntu-arm64.tar.gz", false));
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return Some(("win-vulkan-x64.zip", true));
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        return Some(("win-cpu-arm64.zip", true));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+fn server_exe_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
 impl LlmManager {
     pub fn new(app_handle: &AppHandle, model_manager: Arc<ModelManager>) -> Result<Self> {
         let manager = Self {
-            engine: Arc::new(Mutex::new(None)),
+            server: Arc::new(Mutex::new(None)),
             model_manager,
             app_handle: app_handle.clone(),
             last_activity: Arc::new(AtomicU64::new(Self::now_ms())),
             shutdown_signal: Arc::new(AtomicBool::new(false)),
         };
 
-        // Idle watcher: unload the (multi-GB) LLM after the configured timeout so
-        // it doesn't sit in memory alongside the voice model indefinitely.
+        // Idle watcher: shut the server down after the configured timeout so the
+        // (multi-GB) model doesn't sit in memory indefinitely.
         {
             let app_handle = app_handle.clone();
             let manager = manager.clone();
             let shutdown_signal = manager.shutdown_signal.clone();
-            thread::spawn(move || {
-                debug!("LLM idle watcher thread started");
+            std::thread::spawn(move || {
                 while !shutdown_signal.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_secs(10));
                     if shutdown_signal.load(Ordering::Relaxed) {
                         break;
                     }
-
                     let timeout = get_settings(&app_handle).model_unload_timeout;
-                    // `Immediately` is handled right after each generation.
                     if timeout == ModelUnloadTimeout::Immediately {
                         continue;
                     }
-
                     if let Some(limit_seconds) = timeout.to_seconds() {
-                        let last = manager.last_activity.load(Ordering::Relaxed);
-                        let idle_ms = Self::now_ms().saturating_sub(last);
+                        let idle_ms = Self::now_ms()
+                            .saturating_sub(manager.last_activity.load(Ordering::Relaxed));
                         if idle_ms > limit_seconds * 1000 && manager.is_loaded() {
-                            info!("LLM idle for {}s, unloading", idle_ms / 1000);
+                            info!("LLM server idle for {}s, shutting down", idle_ms / 1000);
                             manager.unload();
                         }
                     }
                 }
-                debug!("LLM idle watcher thread shutting down");
             });
         }
 
@@ -135,223 +143,277 @@ impl LlmManager {
         self.last_activity.store(Self::now_ms(), Ordering::Relaxed);
     }
 
-    /// Lock the engine, recovering from poison if a previous generation panicked.
-    fn lock_engine(&self) -> MutexGuard<'_, Option<LoadedLlm>> {
-        self.engine.lock().unwrap_or_else(|poisoned| {
-            warn!("LLM engine mutex was poisoned, recovering");
-            poisoned.into_inner()
-        })
+    fn lock_server(&self) -> MutexGuard<'_, Option<RunningServer>> {
+        self.server.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Whether a server process is currently running (and still alive).
     pub fn is_loaded(&self) -> bool {
-        self.lock_engine().is_some()
+        let mut guard = self.lock_server();
+        if let Some(server) = guard.as_mut() {
+            match server.child.try_wait() {
+                Ok(Some(_)) => {
+                    *guard = None; // process exited
+                    false
+                }
+                _ => true,
+            }
+        } else {
+            false
+        }
     }
 
-    /// Id of the currently loaded model, if any.
     pub fn current_model_id(&self) -> Option<String> {
-        self.lock_engine().as_ref().map(|l| l.model_id.clone())
+        let mut guard = self.lock_server();
+        if let Some(server) = guard.as_mut() {
+            if matches!(server.child.try_wait(), Ok(Some(_))) {
+                *guard = None;
+                return None;
+            }
+            return Some(server.model_id.clone());
+        }
+        None
     }
 
     pub fn unload(&self) {
-        let mut engine = self.lock_engine();
-        if engine.is_some() {
-            *engine = None;
-            debug!("LLM model unloaded");
+        let mut guard = self.lock_server();
+        if guard.take().is_some() {
+            debug!("LLM server stopped");
         }
     }
 
-    /// Load `model_id` into `slot` if it isn't already the active model.
-    fn ensure_loaded(&self, slot: &mut Option<LoadedLlm>, model_id: &str) -> Result<()> {
-        if slot.as_ref().map(|l| l.model_id.as_str()) == Some(model_id) {
-            return Ok(());
+    /// Directory where the downloaded `llama-server` runtime lives.
+    fn runtime_dir(&self) -> Result<PathBuf> {
+        Ok(crate::portable::app_data_dir(&self.app_handle)
+            .map_err(|e| anyhow!("Failed to get app data dir: {}", e))?
+            .join("llama-runtime"))
+    }
+
+    /// Path to the `llama-server` binary, if already downloaded.
+    fn existing_server_binary(&self) -> Option<PathBuf> {
+        let dir = self.runtime_dir().ok()?;
+        let p = dir.join(server_exe_name());
+        p.exists().then_some(p)
+    }
+
+    /// Ensure the `llama-server` binary is present, downloading + extracting the
+    /// platform release archive on first use. Returns the binary path.
+    async fn ensure_server_binary(&self) -> Result<PathBuf> {
+        if let Some(p) = self.existing_server_binary() {
+            return Ok(p);
         }
 
-        // Drop any previously loaded model first to free memory before loading.
-        *slot = None;
+        let (suffix, is_zip) = server_asset()
+            .ok_or_else(|| anyhow!("Local LLM is not supported on this platform/architecture"))?;
+        let asset = format!("llama-{}-bin-{}", LLAMA_RELEASE_TAG, suffix);
+        let url = format!(
+            "https://github.com/ggml-org/llama.cpp/releases/download/{}/{}",
+            LLAMA_RELEASE_TAG, asset
+        );
+        let runtime_dir = self.runtime_dir()?;
+        fs::create_dir_all(&runtime_dir)?;
 
-        let backend = global_backend()?;
-        let path = self.model_manager.get_model_path(model_id)?;
-        info!("Loading LLM model '{}' from {:?}", model_id, path);
+        info!("Downloading llama-server runtime from {}", url);
+        let bytes = reqwest::Client::new()
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| anyhow!("Failed to download llama-server: {}", e))?
+            .error_for_status()
+            .map_err(|e| anyhow!("Failed to download llama-server: {}", e))?
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("Failed to read llama-server download: {}", e))?;
 
-        let model_params =
-            LlamaModelParams::default().with_n_gpu_layers(gpu_layers(&self.app_handle));
-        let model = LlamaModel::load_from_file(backend, &path, &model_params)
-            .map_err(|e| anyhow!("Failed to load LLM model '{}': {}", model_id, e))?;
+        let archive_path = runtime_dir.join(&asset);
+        fs::write(&archive_path, &bytes)?;
 
-        // Prefer the chat template embedded in the GGUF; fall back to ChatML.
-        let template = match model.chat_template(None) {
-            Ok(t) => t,
-            Err(e) => {
-                warn!(
-                    "Model '{}' has no embedded chat template ({}); falling back to ChatML",
-                    model_id, e
-                );
-                LlamaChatTemplate::new("chatml")
-                    .map_err(|e| anyhow!("Failed to build fallback chat template: {}", e))?
+        // Extraction touches the filesystem and can be slow; keep it off the
+        // async runtime.
+        let runtime_dir_cloned = runtime_dir.clone();
+        let archive_path_cloned = archive_path.clone();
+        tokio::task::spawn_blocking(move || {
+            extract_archive(&archive_path_cloned, &runtime_dir_cloned, is_zip)
+        })
+        .await
+        .map_err(|e| anyhow!("Extraction task failed: {}", e))??;
+        let _ = fs::remove_file(&archive_path);
+
+        // The official archives nest the binaries under build/bin (or similar);
+        // find llama-server anywhere in the tree and flatten its directory so the
+        // binary sits next to its shared libraries.
+        let found = find_file(&runtime_dir, server_exe_name())
+            .ok_or_else(|| anyhow!("llama-server not found in downloaded archive"))?;
+        let bin_dir = found.parent().unwrap().to_path_buf();
+        let final_path = runtime_dir.join(server_exe_name());
+        if bin_dir != runtime_dir {
+            // Move every file from the binary's directory up into runtime_dir so
+            // the loader finds the sibling libs next to the executable.
+            for entry in fs::read_dir(&bin_dir)? {
+                let entry = entry?;
+                let dest = runtime_dir.join(entry.file_name());
+                let _ = fs::rename(entry.path(), &dest);
             }
-        };
+        }
 
-        *slot = Some(LoadedLlm {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&final_path)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&final_path, perms)?;
+        }
+
+        info!("llama-server runtime ready at {:?}", final_path);
+        Ok(final_path)
+    }
+
+    /// Number of layers to offload to the GPU, honoring the accelerator setting.
+    fn gpu_layers(&self) -> i32 {
+        match get_settings(&self.app_handle).whisper_accelerator {
+            WhisperAcceleratorSetting::Cpu => 0,
+            _ => 999,
+        }
+    }
+
+    /// Start (or restart) the server for `model_id` if it isn't already running.
+    fn ensure_server_started(&self, model_id: &str, server_bin: &Path) -> Result<()> {
+        // Already running the right model?
+        if self.current_model_id().as_deref() == Some(model_id) {
+            return Ok(());
+        }
+        // Stop any server bound to a different model.
+        self.unload();
+
+        let model_path = self.model_manager.get_model_path(model_id)?;
+        let runtime_dir = server_bin.parent().unwrap().to_path_buf();
+        let ngl = self.gpu_layers();
+
+        info!(
+            "Starting llama-server for model '{}' on port {}",
+            model_id, SERVER_PORT
+        );
+        let mut cmd = Command::new(server_bin);
+        cmd.arg("-m")
+            .arg(&model_path)
+            .arg("--host")
+            .arg(SERVER_HOST)
+            .arg("--port")
+            .arg(SERVER_PORT.to_string())
+            .arg("-ngl")
+            .arg(ngl.to_string())
+            .arg("--no-webui")
+            .current_dir(&runtime_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        // Ensure the loader finds the sibling shared libraries.
+        #[cfg(target_os = "linux")]
+        cmd.env("LD_LIBRARY_PATH", &runtime_dir);
+        #[cfg(target_os = "macos")]
+        cmd.env("DYLD_FALLBACK_LIBRARY_PATH", &runtime_dir);
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| anyhow!("Failed to start llama-server: {}", e))?;
+
+        *self.lock_server() = Some(RunningServer {
             model_id: model_id.to_string(),
-            model,
-            template,
+            child,
         });
-        info!("LLM model '{}' loaded", model_id);
         Ok(())
     }
 
+    /// Poll the server's `/health` endpoint until it reports ready.
+    async fn wait_for_health(&self) -> Result<()> {
+        let url = format!("http://{}:{}/health", SERVER_HOST, SERVER_PORT);
+        let client = reqwest::Client::new();
+        let start = Instant::now();
+        while start.elapsed() < HEALTH_TIMEOUT {
+            // Bail out early if the process died (e.g. bad model / port in use).
+            if !self.is_loaded() {
+                return Err(anyhow!("llama-server exited before becoming ready"));
+            }
+            if let Ok(resp) = client.get(&url).send().await {
+                if resp.status().is_success() {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(anyhow!("llama-server did not become ready within timeout"))
+    }
+
     /// Generate text from `system_prompt` + `transcript`, constrained to match
-    /// `json_schema` (a JSON Schema string). Blocking and CPU/GPU-heavy — callers
-    /// must run this off the async runtime (e.g. `tokio::task::spawn_blocking`).
-    pub fn generate(
+    /// `json_schema`. Downloads/starts the server as needed.
+    pub async fn generate(
         &self,
         model_id: &str,
         system_prompt: &str,
         transcript: &str,
-        json_schema: &str,
+        json_schema: serde_json::Value,
     ) -> Result<String> {
-        let mut engine = self.lock_engine();
-        self.ensure_loaded(&mut engine, model_id)?;
-        let loaded = engine
-            .as_ref()
-            .ok_or_else(|| anyhow!("LLM model failed to load"))?;
-
-        // Catch panics from the FFI layer so the mutex isn't left poisoned and the
-        // app stays alive. On panic we drop the (possibly corrupt) model.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            Self::run_generation(loaded, system_prompt, transcript, json_schema)
-        }));
-
+        let server_bin = self.ensure_server_binary().await?;
+        self.ensure_server_started(model_id, &server_bin)?;
+        self.wait_for_health().await?;
         self.touch_activity();
 
-        match result {
-            Ok(text) => text,
-            Err(_) => {
-                error!("LLM generation panicked; unloading model");
-                *engine = None;
-                Err(anyhow!("LLM generation failed unexpectedly"))
-            }
-        }
-    }
+        // Talk to the local server with the OpenAI-compatible client. llama-server
+        // ignores the model name (it serves the model passed via -m) and needs no
+        // API key. `supports_structured_output` drives the json_schema request.
+        let provider = PostProcessProvider {
+            id: "local-llm".to_string(),
+            label: "Local LLM".to_string(),
+            base_url: format!("http://{}:{}/v1", SERVER_HOST, SERVER_PORT),
+            allow_base_url_edit: false,
+            models_endpoint: None,
+            supports_structured_output: true,
+        };
 
-    /// Core decode loop. Separated so it can be wrapped in `catch_unwind`.
-    fn run_generation(
-        loaded: &LoadedLlm,
-        system_prompt: &str,
-        transcript: &str,
-        json_schema: &str,
-    ) -> Result<String> {
-        let backend = global_backend()?;
-        let model = &loaded.model;
+        let content = crate::llm_client::send_chat_completion_with_schema(
+            &provider,
+            String::new(),
+            model_id,
+            transcript.to_string(),
+            Some(system_prompt.to_string()),
+            Some(json_schema),
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| anyhow!("Task generation request failed: {}", e))?;
 
-        // Build the prompt via the model's chat template. Some families (e.g.
-        // Gemma) reject a `system` role, so fall back to folding the system text
-        // into the user turn.
-        let prompt = build_prompt(model, &loaded.template, system_prompt, transcript)?;
-        let tokens = model
-            .str_to_token(&prompt, AddBos::Always)
-            .map_err(|e| anyhow!("Failed to tokenize prompt: {}", e))?;
-
-        if tokens.is_empty() {
-            return Err(anyhow!("Prompt tokenized to zero tokens"));
-        }
-
-        // Context sized to fit prompt + output, capped by the model's training ctx.
-        let needed = tokens.len() as u32 + MAX_OUTPUT_TOKENS as u32 + 16;
-        let n_ctx = needed
-            .min(model.n_ctx_train())
-            .min(MAX_CONTEXT_TOKENS)
-            .max(512);
-        if tokens.len() as u32 >= n_ctx {
-            return Err(anyhow!(
-                "Transcript is too long for this model's context window ({} tokens)",
-                n_ctx
-            ));
-        }
-
-        let threads = thread::available_parallelism()
-            .map(|n| n.get() as i32)
-            .unwrap_or(4);
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(n_ctx))
-            .with_n_batch(n_ctx)
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads);
-        let mut ctx = model
-            .new_context(backend, ctx_params)
-            .map_err(|e| anyhow!("Failed to create LLM context: {}", e))?;
-
-        // Constrain output to valid JSON matching the task schema.
-        let grammar = llama_cpp_2::json_schema_to_grammar(json_schema)
-            .map_err(|e| anyhow!("Failed to build JSON grammar: {}", e))?;
-        let grammar_sampler = LlamaSampler::grammar(model, &grammar, "root")
-            .map_err(|e| anyhow!("Failed to build grammar sampler: {}", e))?;
-        let mut sampler = LlamaSampler::chain_simple([grammar_sampler, LlamaSampler::greedy()]);
-
-        // Decode the prompt.
-        let mut batch = LlamaBatch::new(n_ctx as usize, 1);
-        let last_idx = tokens.len() - 1;
-        for (i, token) in tokens.iter().enumerate() {
-            batch
-                .add(*token, i as i32, &[0], i == last_idx)
-                .map_err(|e| anyhow!("Failed to add prompt token to batch: {}", e))?;
-        }
-        ctx.decode(&mut batch)
-            .map_err(|e| anyhow!("Failed to decode prompt: {}", e))?;
-
-        // Generation loop.
-        let mut output = String::new();
-        let mut sample_idx = batch.n_tokens() - 1;
-        let mut n_cur = tokens.len() as i32;
-
-        for _ in 0..MAX_OUTPUT_TOKENS {
-            let token = sampler.sample(&ctx, sample_idx);
-            if model.is_eog_token(token) {
-                break;
-            }
-
-            #[allow(deprecated)]
-            if let Ok(piece) = model.token_to_str(token, Special::Plaintext) {
-                output.push_str(&piece);
-            }
-
-            batch.clear();
-            batch
-                .add(token, n_cur, &[0], true)
-                .map_err(|e| anyhow!("Failed to add generated token to batch: {}", e))?;
-            n_cur += 1;
-            sample_idx = 0; // single-token batch: logits at index 0
-            ctx.decode(&mut batch)
-                .map_err(|e| anyhow!("Failed to decode token: {}", e))?;
-        }
-
-        Ok(output)
+        self.touch_activity();
+        content.ok_or_else(|| anyhow!("LLM returned an empty response"))
     }
 }
 
-/// Apply the chat template, folding the system prompt into the user turn if the
-/// model's template rejects a dedicated system role.
-fn build_prompt(
-    model: &LlamaModel,
-    template: &LlamaChatTemplate,
-    system_prompt: &str,
-    transcript: &str,
-) -> Result<String> {
-    let sys = LlamaChatMessage::new("system".to_string(), system_prompt.to_string())
-        .map_err(|e| anyhow!("Failed to build system message: {}", e))?;
-    let user = LlamaChatMessage::new("user".to_string(), transcript.to_string())
-        .map_err(|e| anyhow!("Failed to build user message: {}", e))?;
-
-    if let Ok(prompt) = model.apply_chat_template(template, &[sys, user], true) {
-        return Ok(prompt);
+/// Extract a `.tar.gz` or `.zip` archive into `dest`.
+fn extract_archive(archive: &Path, dest: &Path, is_zip: bool) -> Result<()> {
+    if is_zip {
+        let file = fs::File::open(archive)?;
+        let mut zip = zip::ZipArchive::new(file)?;
+        zip.extract(dest)?;
+    } else {
+        let file = fs::File::open(archive)?;
+        let mut tar = tar::Archive::new(GzDecoder::new(file));
+        tar.unpack(dest)?;
     }
+    Ok(())
+}
 
-    // Fallback: merge system + transcript into a single user message.
-    debug!("Chat template rejected system role; folding it into the user turn");
-    let merged = format!("{}\n\n{}", system_prompt.trim(), transcript);
-    let user_only = LlamaChatMessage::new("user".to_string(), merged)
-        .map_err(|e| anyhow!("Failed to build merged user message: {}", e))?;
-    model
-        .apply_chat_template(template, &[user_only], true)
-        .map_err(|e| anyhow!("Failed to apply chat template: {}", e))
+/// Recursively find a file named `name` under `dir`.
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+            return Some(path);
+        }
+    }
+    None
 }

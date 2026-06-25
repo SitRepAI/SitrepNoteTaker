@@ -267,8 +267,8 @@ pub async fn unload_llm_model_manually(
 /// Extract a structured task list from a transcript using a local LLM.
 ///
 /// `model_id`/`prompt_id` fall back to the persisted task settings when `None`.
-/// The heavy llama.cpp work runs on a blocking thread so the async runtime is
-/// never starved.
+/// Inference runs in a local `llama-server` sidecar process (see
+/// [`crate::managers::llm::LlmManager`]); this awaits the HTTP response.
 #[tauri::command]
 #[specta::specta]
 pub async fn generate_tasks_from_transcript(
@@ -315,15 +315,11 @@ pub async fn generate_tasks_from_transcript(
 
     // The transcript is sent separately, so drop the ${output} placeholder.
     let system_prompt = prompt_template.replace("${output}", "").trim().to_string();
-    let schema = task_json_schema().to_string();
 
-    let manager = (*llm_manager).clone();
-    let raw = tokio::task::spawn_blocking(move || {
-        manager.generate(&model_id, &system_prompt, &transcript, &schema)
-    })
-    .await
-    .map_err(|e| format!("Task generation thread failed: {}", e))?
-    .map_err(|e| e.to_string())?;
+    let raw = llm_manager
+        .generate(&model_id, &system_prompt, &transcript, task_json_schema())
+        .await
+        .map_err(|e| e.to_string())?;
 
     // Free the model immediately if the user has opted into that.
     if settings.model_unload_timeout == ModelUnloadTimeout::Immediately {
