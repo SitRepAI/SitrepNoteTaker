@@ -21,14 +21,16 @@ jobs:
       matrix:
         include:
           # macOS builds unsigned for now (Apple Developer Certificate secrets
-          # are not configured). Produces an unsigned .dmg/.app — Gatekeeper
-          # requires a right-click → Open on first launch.
+          # are not configured) and produce a .app only — the .dmg bundler runs
+          # a Finder/AppleScript styling step that fails in headless CI. The
+          # uploaded .app is fully usable (Gatekeeper needs a right-click → Open
+          # on first launch since it's unsigned).
           - platform: "macos-26"
-            args: "--target aarch64-apple-darwin"
+            args: "--bundles app --target aarch64-apple-darwin"
             target: "aarch64-apple-darwin"
             sign: false
           - platform: "macos-latest"
-            args: "--target x86_64-apple-darwin"
+            args: "--bundles app --target x86_64-apple-darwin"
             target: "x86_64-apple-darwin"
             sign: false
           - platform: "ubuntu-22.04"
