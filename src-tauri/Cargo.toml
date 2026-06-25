@@ -96,10 +96,13 @@ tauri-plugin-single-instance = "2.3.2"
 
 [target.'cfg(windows)'.dependencies]
 transcribe-rs = { version = "0.3.3", features = ["whisper-vulkan", "ort-directml"] }
+# CPU-only: the task/summary LLM runs occasionally in the background, so GPU
+# isn't worth it — and llama.cpp's newer ggml Vulkan backend needs a
+# SPIRV-Headers CMake package the Windows SDK doesn't ship. Transcription keeps
+# its GPU via transcribe-rs whisper-vulkan above.
 llama-cpp-2 = { version = "0.1.150", default-features = false, features = [
   "common",
   "sampler",
-  "vulkan",
 ] }
 windows = { version = "0.61.3", features = [
   "Win32_Media_Audio_Endpoints",
@@ -123,10 +126,11 @@ llama-cpp-2 = { version = "0.1.150", default-features = false, features = [
 gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
 gtk = "0.18"
 transcribe-rs = { version = "0.3.3", features = ["whisper-vulkan"] }
+# CPU-only LLM (see the Windows block above for rationale). Transcription keeps
+# GPU via whisper-vulkan.
 llama-cpp-2 = { version = "0.1.150", default-features = false, features = [
   "common",
   "sampler",
-  "vulkan",
 ] }
 
 [patch.crates-io]
