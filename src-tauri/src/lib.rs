@@ -8,8 +8,10 @@ mod clipboard;
 mod commands;
 mod helpers;
 mod input;
+mod live_transcription;
 mod llm_client;
 mod managers;
+mod notes;
 mod overlay;
 pub mod portable;
 mod settings;
@@ -20,6 +22,7 @@ mod transcription_coordinator;
 mod tray;
 mod tray_i18n;
 mod utils;
+mod wake_word;
 
 pub use cli::CliArgs;
 #[cfg(debug_assertions)]
@@ -171,6 +174,21 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
     app_handle.manage(llm_manager.clone());
+
+    // Wake-word ("Hey SitRep") listener. Always managed so the audio monitor
+    // callback can reach it; only active when the user enables the feature.
+    let wake_word_listener = wake_word::WakeWordListener::new(app_handle);
+    app_handle.manage(wake_word_listener.clone());
+    if get_settings(app_handle).wake_word_enabled {
+        wake_word_listener.set_enabled(true);
+    }
+
+    // Live transcription captions. Always managed so the audio monitor callback
+    // can reach it; only buffers/transcribes while a recording session is active
+    // and the feature is enabled.
+    let live_transcriber = live_transcription::LiveTranscriber::new(app_handle);
+    live_transcriber.set_enabled(get_settings(app_handle).live_transcription_enabled);
+    app_handle.manage(live_transcriber);
 
     // Note: Shortcuts are NOT initialized here.
     // The frontend is responsible for calling the `initialize_shortcuts` command
@@ -331,6 +349,9 @@ pub fn run(cli_args: CliArgs) {
             shortcut::change_audio_feedback_volume_setting,
             shortcut::change_sound_theme_setting,
             shortcut::change_start_hidden_setting,
+            shortcut::change_wake_word_enabled_setting,
+            shortcut::change_wake_word_phrase_setting,
+            shortcut::change_live_transcription_enabled_setting,
             shortcut::change_autostart_setting,
             shortcut::change_translate_to_english_setting,
             shortcut::change_selected_language_setting,
@@ -358,6 +379,8 @@ pub fn run(cli_args: CliArgs) {
             shortcut::delete_post_process_prompt,
             shortcut::set_post_process_selected_prompt,
             shortcut::change_tasks_enabled_setting,
+            shortcut::update_user_profile,
+            shortcut::set_meeting_overlay_corner,
             shortcut::set_tasks_llm_model,
             shortcut::add_task_prompt,
             shortcut::update_task_prompt,
@@ -383,6 +406,12 @@ pub fn run(cli_args: CliArgs) {
             trigger_update_check,
             show_main_window_command,
             commands::cancel_operation,
+            commands::trigger_binding,
+            commands::list_profiles,
+            commands::create_profile,
+            commands::switch_profile,
+            commands::delete_profile,
+            commands::logout_profile,
             commands::is_portable,
             commands::get_app_dir_path,
             commands::get_app_settings,
@@ -429,6 +458,7 @@ pub fn run(cli_args: CliArgs) {
             commands::transcription::get_model_load_status,
             commands::transcription::unload_model_manually,
             commands::history::get_history_entries,
+            commands::history::get_notes,
             commands::history::toggle_history_entry_saved,
             commands::history::set_history_entry_tasks,
             commands::history::get_audio_file_path,
@@ -523,10 +553,10 @@ pub fn run(cli_args: CliArgs) {
             let mut win_builder =
                 tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("/".into()))
                     .title("SitRep")
-                    .inner_size(680.0, 570.0)
-                    .min_inner_size(680.0, 570.0)
+                    .inner_size(1040.0, 720.0)
+                    .min_inner_size(760.0, 560.0)
                     .resizable(true)
-                    .maximizable(false)
+                    .maximizable(true)
                     .visible(false);
 
             if let Some(data_dir) = portable::data_dir() {
@@ -569,9 +599,11 @@ pub fn run(cli_args: CliArgs) {
             }
 
             // Show main window only if not starting hidden.
-            // CLI --start-hidden flag overrides the setting.
+            // CLI --start-hidden flag overrides the setting; --show-window
+            // overrides both and forces the window to show (used by `bun start`).
             // But if permission onboarding is required, always show the window.
-            let should_hide = settings.start_hidden || cli_args.start_hidden;
+            let should_hide =
+                (settings.start_hidden || cli_args.start_hidden) && !cli_args.show_window;
             let should_force_show = should_force_show_permissions_window(&app_handle);
 
             // If start_hidden but tray is disabled, we must show the window

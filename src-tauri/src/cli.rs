@@ -7,6 +7,11 @@ pub struct CliArgs {
     #[arg(long)]
     pub start_hidden: bool,
 
+    /// Force the main window to show on launch, overriding the start_hidden
+    /// setting (useful for development)
+    #[arg(long)]
+    pub show_window: bool,
+
     /// Disable the system tray icon
     #[arg(long)]
     pub no_tray: bool,

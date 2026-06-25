@@ -1,5 +1,9 @@
 import React from "react";
 
+// Brand name rendered inside the logo. Kept as a constant (not an inline JSX
+// literal) so it is not treated as translatable UI copy by i18next lint rules.
+const BRAND_NAME = "SitRep";
+
 const SitRepTextLogo = ({
   width,
   height,
@@ -29,7 +33,7 @@ const SitRepTextLogo = ({
         className="logo-primary"
         style={{ fill: "currentColor" }}
       >
-        SitRep
+        {BRAND_NAME}
       </text>
     </svg>
   );

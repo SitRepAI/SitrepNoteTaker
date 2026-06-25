@@ -114,12 +114,15 @@ impl TranscriptionManager {
                         continue;
                     }
 
-                    // While recording, keep the idle timer fresh so the
-                    // model is never unloaded mid-session.
+                    // While recording — or while wake-word listening is enabled —
+                    // keep the idle timer fresh so the model stays warm and ready.
+                    // Unloading mid-session would drop a recording; unloading while
+                    // wake-word is armed causes a slow cold-start that misses the
+                    // first utterances after a quiet period.
                     let is_recording = app_handle_cloned
                         .try_state::<Arc<AudioRecordingManager>>()
                         .map_or(false, |a| a.is_recording());
-                    if is_recording {
+                    if is_recording || settings.wake_word_enabled {
                         manager_cloned.touch_activity();
                         continue;
                     }
@@ -243,6 +246,11 @@ impl TranscriptionManager {
         if settings.model_unload_timeout == ModelUnloadTimeout::Immediately
             && self.is_model_loaded()
         {
+            // Keep the model resident while wake-word listening needs it on
+            // standby — otherwise every background scan would unload it.
+            if settings.wake_word_enabled {
+                return;
+            }
             info!("Immediately unloading model after {}", context);
             if let Err(e) = self.unload_model() {
                 warn!("Failed to immediately unload model: {}", e);

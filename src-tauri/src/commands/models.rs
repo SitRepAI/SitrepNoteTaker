@@ -314,8 +314,29 @@ pub async fn generate_tasks_from_transcript(
         .unwrap_or_else(|| DEFAULT_TASK_PROMPT.to_string());
 
     // The transcript is sent separately, so drop the ${output} placeholder.
-    let system_prompt = prompt_template.replace("${output}", "").trim().to_string();
-    let schema = task_json_schema().to_string();
+    let mut system_prompt = prompt_template.replace("${output}", "").trim().to_string();
+
+    // Include teammates (and their roles) so the model can assign each task to
+    // the person whose role best fits.
+    let teammate_names: Vec<String> = settings.teammates.iter().map(|t| t.name.clone()).collect();
+    if !teammate_names.is_empty() {
+        let roster = settings
+            .teammates
+            .iter()
+            .map(|t| match t.role.as_deref() {
+                Some(role) if !role.trim().is_empty() => format!("{} ({})", t.name, role.trim()),
+                _ => t.name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        system_prompt.push_str(&format!(
+            "\n\nAssign each action item to the teammate whose role best fits the work. \
+             Teammates: {}. Set \"assignee\" to exactly one of these names, \
+             or omit it if no teammate clearly fits.",
+            roster
+        ));
+    }
+    let schema = task_json_schema(&teammate_names).to_string();
 
     let manager = (*llm_manager).clone();
     let raw = tokio::task::spawn_blocking(move || {

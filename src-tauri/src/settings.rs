@@ -93,6 +93,33 @@ pub struct LLMPrompt {
     pub prompt: String,
 }
 
+/// A teammate the user works with. Used so the task-extraction LLM can suggest
+/// who each action item should be assigned to.
+#[derive(Serialize, Deserialize, Debug, Clone, Type)]
+pub struct Teammate {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// A local user profile (no password). Each profile has its own identity +
+/// teammates; notes are scoped per profile via the history DB `profile_id`.
+/// The active profile's identity is mirrored into the top-level `user_name` /
+/// `company` / `teammates` fields so the rest of the app can read it directly.
+#[derive(Serialize, Deserialize, Debug, Clone, Type)]
+pub struct Profile {
+    pub id: String,
+    /// The user's name; also shown on the startup picker.
+    pub name: String,
+    #[serde(default)]
+    pub company: String,
+    #[serde(default)]
+    pub teammates: Vec<Teammate>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Type)]
 pub struct PostProcessProvider {
     pub id: String,
@@ -112,6 +139,20 @@ pub enum OverlayPosition {
     None,
     Top,
     Bottom,
+}
+
+/// Which corner the floating meeting-mode indicator sits in.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum MeetingOverlayCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+fn default_meeting_overlay_corner() -> MeetingOverlayCorner {
+    MeetingOverlayCorner::TopRight
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type)]
@@ -353,6 +394,12 @@ pub struct AppSettings {
     pub selected_model: String,
     #[serde(default = "default_always_on_microphone")]
     pub always_on_microphone: bool,
+    #[serde(default = "default_wake_word_enabled")]
+    pub wake_word_enabled: bool,
+    #[serde(default = "default_wake_word_phrase")]
+    pub wake_word_phrase: String,
+    #[serde(default = "default_live_transcription_enabled")]
+    pub live_transcription_enabled: bool,
     #[serde(default)]
     pub selected_microphone: Option<String>,
     #[serde(default)]
@@ -411,6 +458,20 @@ pub struct AppSettings {
     pub task_prompts: Vec<LLMPrompt>,
     #[serde(default)]
     pub task_selected_prompt_id: Option<String>,
+    // --- User profile (active profile's working copy) ---
+    #[serde(default)]
+    pub user_name: String,
+    #[serde(default)]
+    pub company: String,
+    #[serde(default)]
+    pub teammates: Vec<Teammate>,
+    // --- Profiles (local, no password) ---
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub current_profile_id: Option<String>,
+    #[serde(default = "default_meeting_overlay_corner")]
+    pub meeting_overlay_corner: MeetingOverlayCorner,
     #[serde(default)]
     pub mute_while_recording: bool,
     #[serde(default)]
@@ -455,7 +516,19 @@ fn default_translate_to_english() -> bool {
 }
 
 fn default_start_hidden() -> bool {
+    true
+}
+
+fn default_wake_word_enabled() -> bool {
     false
+}
+
+fn default_live_transcription_enabled() -> bool {
+    true
+}
+
+fn default_wake_word_phrase() -> String {
+    "hey sitrep".to_string()
 }
 
 fn default_autostart_enabled() -> bool {
@@ -807,6 +880,9 @@ pub fn get_default_settings() -> AppSettings {
         update_checks_enabled: default_update_checks_enabled(),
         selected_model: "".to_string(),
         always_on_microphone: false,
+        wake_word_enabled: default_wake_word_enabled(),
+        wake_word_phrase: default_wake_word_phrase(),
+        live_transcription_enabled: default_live_transcription_enabled(),
         selected_microphone: None,
         clamshell_microphone: None,
         selected_output_device: None,
@@ -831,6 +907,12 @@ pub fn get_default_settings() -> AppSettings {
         post_process_models: default_post_process_models(),
         post_process_prompts: default_post_process_prompts(),
         post_process_selected_prompt_id: None,
+        user_name: String::new(),
+        company: String::new(),
+        teammates: Vec::new(),
+        profiles: Vec::new(),
+        current_profile_id: None,
+        meeting_overlay_corner: default_meeting_overlay_corner(),
         tasks_enabled: default_tasks_enabled(),
         tasks_llm_model_id: None,
         task_prompts: default_task_prompts(),

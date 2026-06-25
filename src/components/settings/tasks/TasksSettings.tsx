@@ -1,7 +1,6 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { SettingsGroup } from "@/components/ui";
-import { TaskModelSelector } from "./TaskModelSelector";
 import { TaskPromptsSettings } from "./TaskPromptsSettings";
 
 /**
@@ -23,14 +22,10 @@ export const TasksSettings: React.FC = () => {
         </p>
       </div>
 
-      <SettingsGroup title={t("settings.tasks.model.title")}>
-        <p className="text-sm text-text/60 px-1 pb-2">
-          {t("settings.tasks.model.description")}
-        </p>
-        <TaskModelSelector />
-      </SettingsGroup>
-
       <SettingsGroup title={t("settings.tasks.prompts.title")}>
+        <p className="text-sm text-text/60 px-1 pb-2">
+          {t("settings.tasks.model.movedHint")}
+        </p>
         <TaskPromptsSettings />
       </SettingsGroup>
     </div>

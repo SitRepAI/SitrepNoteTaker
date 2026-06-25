@@ -156,6 +156,9 @@ export const ModelsSettings: React.FC = () => {
   // Filter models based on language filter
   const filteredModels = useMemo(() => {
     return models.filter((model: ModelInfo) => {
+      // Only transcription models belong here — LLM/task models live under the
+      // "Task model" tab and must never be selectable as the voice model.
+      if (model.model_kind === "Llm") return false;
       if (languageFilter !== "all") {
         if (!modelSupportsLanguage(model, languageFilter)) return false;
       }

@@ -15,6 +15,14 @@ pub struct TaskItem {
     pub description: Option<String>,
     #[serde(default)]
     pub priority: Option<String>,
+    /// Suggested assignee (a teammate name), or `None`. Set by the LLM when the
+    /// user has teammates configured.
+    #[serde(default)]
+    pub assignee: Option<String>,
+    /// Whether the user has marked this action item complete. Defaults to false;
+    /// the LLM never sets it.
+    #[serde(default)]
+    pub done: bool,
 }
 
 /// Default system prompt used when the user hasn't defined one. Uses the same
@@ -30,7 +38,17 @@ Respond with JSON only.\n\n${output}";
 /// JSON schema the LLM output is constrained to (via a GBNF grammar). An object
 /// with a `tasks` array is used rather than a bare array because some grammar
 /// generators handle a named root more reliably.
-pub fn task_json_schema() -> serde_json::Value {
+pub fn task_json_schema(assignees: &[String]) -> serde_json::Value {
+    let mut item_props = serde_json::json!({
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "priority": { "type": "string", "enum": ["high", "medium", "low"] }
+    });
+    // Constrain the assignee to a known teammate name (grammar enum) when the
+    // user has teammates. Not "required", so the model can omit it (= unassigned).
+    if !assignees.is_empty() {
+        item_props["assignee"] = serde_json::json!({ "type": "string", "enum": assignees });
+    }
     serde_json::json!({
         "type": "object",
         "properties": {
@@ -38,11 +56,7 @@ pub fn task_json_schema() -> serde_json::Value {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "properties": {
-                        "title": { "type": "string" },
-                        "description": { "type": "string" },
-                        "priority": { "type": "string", "enum": ["high", "medium", "low"] }
-                    },
+                    "properties": item_props,
                     "required": ["title"],
                     "additionalProperties": false
                 }
@@ -108,6 +122,41 @@ fn extract_json(s: &str) -> Option<&str> {
             if depth == 0 {
                 return Some(&s[start..=i]);
             }
+        }
+    }
+    None
+}
+
+/// Default prompt for summarizing a note transcript.
+pub const DEFAULT_SUMMARY_PROMPT: &str =
+    "You are an assistant that writes a concise summary of a meeting or voice-note transcript. \
+Capture the key points, decisions, and any context in 2-4 sentences of plain prose. \
+Do not invent details. Respond with JSON only.";
+
+/// JSON schema constraining the summary model output to `{ "summary": string }`.
+pub fn summary_json_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": { "summary": { "type": "string" } },
+        "required": ["summary"]
+    })
+}
+
+#[derive(Deserialize)]
+struct SummaryWrapper {
+    #[serde(default)]
+    summary: String,
+}
+
+/// Parse the model's raw output into a summary string, tolerating reasoning
+/// blocks and surrounding prose. Returns `None` if no non-empty summary found.
+pub fn parse_summary(raw: &str) -> Option<String> {
+    let cleaned = strip_reasoning(raw).trim();
+    let json_slice = extract_json(cleaned).unwrap_or(cleaned);
+    if let Ok(w) = serde_json::from_str::<SummaryWrapper>(json_slice) {
+        let s = w.summary.trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
         }
     }
     None

@@ -15,7 +15,14 @@
     "postProcessing": "Post-Elaborazione",
     "history": "Cronologia",
     "debug": "Debug",
-    "about": "Informazioni"
+    "about": "Informazioni",
+    "home": "Home",
+    "groupSettings": "Settings",
+    "tasks": "Tasks",
+    "meeting": "Meeting",
+    "profile": "Profile",
+    "notes": "Notes",
+    "actionItems": "Action items"
   },
   "onboarding": {
     "subtitle": "Per cominciare, scegli un modello di riconoscimento vocale",
@@ -117,6 +124,11 @@
         "checkFailed": "Impossibile verificare i permessi. Riprova.",
         "requestFailed": "Impossibile richiedere il permesso. Riprova."
       }
+    },
+    "profile": {
+      "title": "Tell us about you",
+      "subtitle": "This helps SitRep personalize your notes and assign action items to the right people. You can change this later in Settings.",
+      "continue": "Continue"
     }
   },
   "modelSelector": {
@@ -171,7 +183,11 @@
       },
       "noModelsMatch": "Nessun modello corrisponde a questo filtro.",
       "yourModels": "Modelli scaricati",
-      "availableModels": "Disponibili per il Download"
+      "availableModels": "Disponibili per il Download",
+      "tabs": {
+        "transcription": "Transcription",
+        "task": "Task model"
+      }
     },
     "general": {
       "title": "Generale",
@@ -245,7 +261,8 @@
         "output": "Output",
         "transcription": "Trascrizione",
         "history": "Cronologia",
-        "experimental": "Sperimentale"
+        "experimental": "Sperimentale",
+        "voice": "Voice Activation"
       },
       "experimentalToggle": {
         "label": "Funzionalità Sperimentali",
@@ -356,6 +373,17 @@
         "add": "Aggiungi",
         "remove": "Rimuovi {{word}}",
         "duplicate": "\"{{word}}\" esiste già"
+      },
+      "wakeWord": {
+        "label": "Wake Word (“Hey SitRep”)",
+        "description": "Listen in the background and start dictation when you speak the wake phrase. Keeps the microphone active while enabled.",
+        "phraseLabel": "Wake phrase",
+        "phrasePlaceholder": "hey sitrep",
+        "phraseHelp": "Spoken phrase that starts dictation. Two or three clear syllables work best."
+      },
+      "liveTranscription": {
+        "label": "Live Captions",
+        "description": "Show your words next to the recording overlay as you speak. This is a live preview only and does not change the final transcription."
       }
     },
     "postProcessing": {
@@ -537,6 +565,55 @@
           "details": "SitRep usa Whisper.cpp per il riconoscimento vocale veloce in locale. Grazie a Georgi Gerganov e collaboratori per il fantastico lavoro."
         }
       }
+    },
+    "tasks": {
+      "title": "Tasks",
+      "description": "Extract a list of actionable tasks from a transcript using a local, on-device LLM.",
+      "enable": {
+        "label": "Tasks",
+        "description": "Extract action items from transcripts using a local LLM"
+      },
+      "model": {
+        "title": "Task Model",
+        "description": "Download and select the local LLM used to extract tasks. Larger models are more accurate but slower and use more memory.",
+        "yourModels": "Your Models",
+        "availableModels": "Available Models",
+        "deleteTitle": "Delete Model",
+        "deleteConfirm": "Delete {{modelName}}? You can download it again later.",
+        "movedHint": "The task model is now selected under Models → Task model."
+      },
+      "prompts": {
+        "title": "Prompt",
+        "selectedPrompt": {
+          "title": "Selected Prompt",
+          "description": "Select a template for extracting tasks or create a new one. Use ${output} to reference the transcript."
+        },
+        "noPrompts": "No prompts available",
+        "selectPrompt": "Select a prompt",
+        "createNew": "Create New Prompt",
+        "promptLabel": "Prompt Label",
+        "promptLabelPlaceholder": "Enter prompt name",
+        "promptInstructions": "Prompt Instructions",
+        "promptInstructionsPlaceholder": "Describe how to extract tasks from the transcript. Example: List the action items as JSON: ${output}",
+        "promptTip": "Tip: Use <code>${output}</code> to insert the transcript in your prompt.",
+        "updatePrompt": "Update Prompt",
+        "deletePrompt": "Delete Prompt",
+        "createPrompt": "Create Prompt",
+        "cancel": "Cancel",
+        "selectToEdit": "Select a prompt above to view and edit its details.",
+        "createFirst": "Click 'Create New Prompt' above to create your first task prompt."
+      },
+      "list": {
+        "heading": "Tasks",
+        "generate": "Generate tasks",
+        "regenerate": "Regenerate",
+        "generating": "Generating…",
+        "empty": "No tasks yet. Click Generate to extract tasks from this transcript.",
+        "copyAll": "Copy all",
+        "copied": "Copied",
+        "copyError": "Failed to copy tasks",
+        "noModel": "Select a task model in Tasks settings first."
+      }
     }
   },
   "footer": {
@@ -607,6 +684,140 @@
   },
   "overlay": {
     "transcribing": "Trascrizione...",
-    "processing": "Elaborazione..."
+    "processing": "Elaborazione...",
+    "meeting": "Meeting",
+    "stop": "Stop"
+  },
+  "home": {
+    "subtitle": "Welcome to your morning brief.",
+    "greeting": {
+      "morning": "Good morning",
+      "afternoon": "Good afternoon",
+      "evening": "Good evening"
+    },
+    "stats": {
+      "unread": "Unread",
+      "agents": "Agents on",
+      "urgent": "Urgent",
+      "notes": "Notes today",
+      "actionItems": "Action items"
+    },
+    "actions": {
+      "dictate": "Start dictation",
+      "note": "New note",
+      "ask": "Ask agent",
+      "meeting": "Start meeting"
+    },
+    "comms": {
+      "title": "Comms"
+    },
+    "schedule": {
+      "title": "Today's schedule"
+    },
+    "notes": {
+      "title": "Recent notes",
+      "empty": "Say your wake word to capture a note — it will appear here with a summary and action items.",
+      "viewAll": "View all notes"
+    },
+    "agents": {
+      "title": "Agents",
+      "status": {
+        "active": "Active",
+        "idle": "Idle",
+        "error": "Needs attention"
+      }
+    },
+    "tasks": {
+      "title": "Urgent tasks",
+      "priority": {
+        "high": "High",
+        "medium": "Medium",
+        "low": "Low"
+      }
+    },
+    "actionItems": {
+      "title": "Action items",
+      "empty": "Action items from your notes will show up here.",
+      "viewAll": "View all action items"
+    },
+    "detail": {
+      "summary": "Summary",
+      "actions": "Action items",
+      "transcript": "Transcript",
+      "close": "Close",
+      "noActions": "No action items.",
+      "colTask": "Action item",
+      "colPriority": "Priority",
+      "colAssignee": "Assignee",
+      "unassigned": "Unassigned",
+      "deleteNote": "Delete note",
+      "deleteNoteTitle": "Delete note",
+      "deleteNoteConfirm": "Delete this note, its summary, action items, and recording? This cannot be undone.",
+      "deleteTask": "Delete action item",
+      "markDone": "Mark done"
+    },
+    "listening": {
+      "label": "Background listening",
+      "description": "Listen for your wake word in the background to start a note hands-free."
+    }
+  },
+  "meeting": {
+    "title": "Meeting mode",
+    "subtitle": "SitRep listens in the background and prepares a summary with action items when you stop.",
+    "start": "Start meeting",
+    "stop": "Stop & summarize",
+    "listening": "Listening…",
+    "processing": "Preparing summary and action items…",
+    "longWarning": "Long recording — audio is held in memory until you stop.",
+    "hint": "Start the meeting, then talk normally. Press stop when done to get your notes.",
+    "cornerLabel": "Meeting indicator corner",
+    "corners": {
+      "top-left": "Top left",
+      "top-right": "Top right",
+      "bottom-left": "Bottom left",
+      "bottom-right": "Bottom right"
+    }
+  },
+  "profile": {
+    "title": "Your profile",
+    "subtitle": "Used to personalize notes and suggest who to assign action items to.",
+    "nameLabel": "Your name",
+    "namePlaceholder": "e.g. Alex Rivera",
+    "companyLabel": "Company",
+    "companyPlaceholder": "e.g. Acme Inc.",
+    "teammatesLabel": "Teammates",
+    "teammatesHint": "People the AI can assign action items to after a meeting.",
+    "teammateNamePlaceholder": "Name",
+    "teammateRolePlaceholder": "Role (optional)",
+    "addTeammate": "Add teammate",
+    "removeTeammate": "Remove teammate",
+    "save": "Save",
+    "saved": "Profile saved",
+    "manage": "Profiles",
+    "addProfile": "Add profile",
+    "switchProfile": "Switch profile",
+    "logout": "Log out"
+  },
+  "profilePicker": {
+    "title": "Who is using SitRep?",
+    "add": "Add profile",
+    "newTitle": "Create a profile",
+    "create": "Create profile",
+    "unnamed": "Unnamed",
+    "back": "Back",
+    "delete": "Delete profile",
+    "confirmDelete": "Confirm delete",
+    "cancelDelete": "Cancel"
+  },
+  "notes": {
+    "title": "Notes",
+    "loadMore": "Load more"
+  },
+  "tasksPage": {
+    "title": "Action items",
+    "empty": "Action items from your notes will show up here.",
+    "open": "Open",
+    "allDone": "All caught up — no open action items.",
+    "completed": "Completed"
   }
 }

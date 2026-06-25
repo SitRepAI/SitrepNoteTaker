@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, Copy, ListTodo, Sparkles } from "lucide-react";
+import { Check, Copy, ListTodo, Sparkles, User } from "lucide-react";
 import { toast } from "sonner";
 import { commands, type HistoryEntry, type TaskItem } from "@/bindings";
 import { Button } from "../../ui/Button";
@@ -171,6 +171,12 @@ export const TaskListPanel: React.FC<{ entry: HistoryEntry }> = ({ entry }) => {
                       }`}
                     >
                       {task.priority}
+                    </span>
+                  )}
+                  {task.assignee && (
+                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] bg-logo-primary/10 text-logo-stroke dark:text-logo-primary">
+                      <User size={10} />
+                      {task.assignee}
                     </span>
                   )}
                 </div>

@@ -47,6 +47,13 @@ pub trait ShortcutAction: Send + Sync {
 // Transcribe Action
 struct TranscribeAction {
     post_process: bool,
+    /// "Note" recordings (e.g. wake-word activated) are NOT pasted into the
+    /// active app. Instead they are saved as a note with an AI summary + action
+    /// items shown inside SitRep.
+    note_mode: bool,
+    /// Meeting recordings (note mode) show the floating corner meeting badge
+    /// instead of the dictation halo.
+    meeting: bool,
 }
 
 /// Field name for structured output JSON schema
@@ -406,7 +413,11 @@ impl ShortcutAction for TranscribeAction {
 
         let binding_id = binding_id.to_string();
         change_tray_icon(app, TrayIconState::Recording);
-        show_recording_overlay(app);
+        if self.meeting {
+            utils::show_meeting_overlay(app);
+        } else {
+            show_recording_overlay(app);
+        }
 
         // Get the microphone mode to determine audio feedback timing
         let settings = get_settings(app);
@@ -458,6 +469,10 @@ impl ShortcutAction for TranscribeAction {
         }
 
         if recording_error.is_none() {
+            // Begin streaming live caption previews for this session.
+            if let Some(lt) = app.try_state::<Arc<crate::live_transcription::LiveTranscriber>>() {
+                lt.start_session();
+            }
             // Dynamically register the cancel shortcut in a separate task to avoid deadlock
             shortcut::register_cancel_shortcut(app);
         } else {
@@ -493,6 +508,12 @@ impl ShortcutAction for TranscribeAction {
         // Unregister the cancel shortcut when transcription stops
         shortcut::unregister_cancel_shortcut(app);
 
+        // End the live caption session; the final transcript comes from the
+        // single full transcription below, not these previews.
+        if let Some(lt) = app.try_state::<Arc<crate::live_transcription::LiveTranscriber>>() {
+            lt.stop_session();
+        }
+
         let stop_time = Instant::now();
         debug!("TranscribeAction::stop called for binding: {}", binding_id);
 
@@ -502,7 +523,12 @@ impl ShortcutAction for TranscribeAction {
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
 
         change_tray_icon(app, TrayIconState::Transcribing);
-        show_transcribing_overlay(app);
+        if self.meeting {
+            // Meeting shows its progress in-app; just hide the corner badge.
+            utils::hide_recording_overlay(app);
+        } else {
+            show_transcribing_overlay(app);
+        }
 
         // Unmute before playing audio feedback so the stop sound is audible
         rm.remove_mute();
@@ -512,6 +538,7 @@ impl ShortcutAction for TranscribeAction {
 
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
         let post_process = self.post_process;
+        let note_mode = self.note_mode;
 
         tauri::async_runtime::spawn(async move {
             let _guard = FinishGuard(ah.clone());
@@ -586,20 +613,78 @@ impl ShortcutAction for TranscribeAction {
                                 process_transcription_output(&ah, &transcription, post_process)
                                     .await;
 
-                            // Save to history if WAV was saved
+                            // Save to history if WAV was saved; keep the id so a
+                            // note recording can attach its summary + tasks.
+                            let mut entry_id: Option<i64> = None;
                             if wav_saved {
-                                if let Err(err) = hm.save_entry(
+                                match hm.save_entry(
                                     file_name,
-                                    transcription,
+                                    transcription.clone(),
                                     post_process,
                                     processed.post_processed_text.clone(),
                                     processed.post_process_prompt.clone(),
                                 ) {
-                                    error!("Failed to save history entry: {}", err);
+                                    Ok(entry) => entry_id = Some(entry.id),
+                                    Err(err) => error!("Failed to save history entry: {}", err),
                                 }
                             }
 
-                            if processed.final_text.is_empty() {
+                            if note_mode {
+                                // Note recording: never paste. Generate an AI
+                                // summary + action items and attach them to the
+                                // entry, then surface the note in the app.
+                                show_processing_overlay(&ah);
+                                let ah_llm = ah.clone();
+                                let transcript_for_llm = transcription.clone();
+                                let insights = tauri::async_runtime::spawn_blocking(move || {
+                                    crate::notes::generate_note_insights(
+                                        &ah_llm,
+                                        &transcript_for_llm,
+                                    )
+                                })
+                                .await
+                                .ok();
+
+                                if let Some(id) = entry_id {
+                                    // Always mark the note with a summary so it
+                                    // surfaces in the app. Use the AI summary when
+                                    // available, otherwise fall back to the
+                                    // transcript (e.g. when no task LLM model is
+                                    // configured/downloaded yet).
+                                    let summary = insights
+                                        .as_ref()
+                                        .and_then(|i| i.summary.clone())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            let t = transcription.trim();
+                                            (!t.is_empty()).then(|| t.to_string())
+                                        });
+                                    if let Some(summary) = summary {
+                                        if let Err(e) = hm.set_entry_summary(id, Some(summary)) {
+                                            error!("Failed to save note summary: {}", e);
+                                        }
+                                    }
+                                    if let Some(insights) = &insights {
+                                        if !insights.tasks.is_empty() {
+                                            match serde_json::to_string(&insights.tasks) {
+                                                Ok(js) => {
+                                                    if let Err(e) = hm.set_entry_tasks(id, Some(js))
+                                                    {
+                                                        error!("Failed to save note tasks: {}", e);
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    error!("Failed to serialize note tasks: {}", e)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let _ = ah.emit("note-saved", entry_id);
+                                utils::hide_recording_overlay(&ah);
+                                change_tray_icon(&ah, TrayIconState::Idle);
+                            } else if processed.final_text.is_empty() {
                                 utils::hide_recording_overlay(&ah);
                                 change_tray_icon(&ah, TrayIconState::Idle);
                             } else {
@@ -703,11 +788,35 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
         "transcribe".to_string(),
         Arc::new(TranscribeAction {
             post_process: false,
+            note_mode: false,
+            meeting: false,
         }) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "transcribe_with_post_process".to_string(),
-        Arc::new(TranscribeAction { post_process: true }) as Arc<dyn ShortcutAction>,
+        Arc::new(TranscribeAction {
+            post_process: true,
+            note_mode: false,
+            meeting: false,
+        }) as Arc<dyn ShortcutAction>,
+    );
+    // Wake-word "note" recording: record → summarize → show in app (no paste).
+    map.insert(
+        "transcribe_note".to_string(),
+        Arc::new(TranscribeAction {
+            post_process: false,
+            note_mode: true,
+            meeting: false,
+        }) as Arc<dyn ShortcutAction>,
+    );
+    // Meeting recording: note mode + the floating corner meeting badge.
+    map.insert(
+        "transcribe_meeting".to_string(),
+        Arc::new(TranscribeAction {
+            post_process: false,
+            note_mode: true,
+            meeting: true,
+        }) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "cancel".to_string(),

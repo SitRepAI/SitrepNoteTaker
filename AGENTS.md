@@ -4,7 +4,6 @@ This file provides guidance to AI coding assistants working with code in this re
 
 ## Development Commands
 
-
 **Prerequisites:**
 
 - [Rust](https://rustup.rs/) (latest stable)
@@ -13,11 +12,13 @@ This file provides guidance to AI coding assistants working with code in this re
 **Core Development:**
 
 ```bash
-# Install dependencies
-bun install
+# Start the app (one command — installs deps, ensures VAD model, applies the
+# macOS CMake workaround, then launches `tauri dev`). See scripts/dev.ts.
+bun start
 
-# Run in development mode
-bun run tauri dev
+# Manual equivalents:
+bun install               # Install dependencies
+bun run tauri dev         # Run in development mode
 # If cmake error on macOS:
 CMAKE_POLICY_VERSION_MINIMUM=3.5 bun run tauri dev
 
@@ -41,7 +42,11 @@ bun run format:frontend   # Prettier only
 bun run format:backend    # cargo fmt only
 ```
 
-**Model Setup (Required for Development):**
+**Model Setup:**
+
+The Silero VAD model (`src-tauri/resources/models/silero_vad_v4.onnx`) is
+committed to the repo, and `bun start` downloads it as a fallback if missing, so
+no manual step is normally required. To fetch it by hand:
 
 ```bash
 mkdir -p src-tauri/resources/models
@@ -181,6 +186,7 @@ SitRep supports command-line parameters on all platforms for integration with sc
 | `--toggle-post-process`  | Toggle recording with post-processing on/off               |
 | `--cancel`               | Cancel the current operation on a running instance         |
 | `--start-hidden`         | Launch without showing the main window (tray icon visible) |
+| `--show-window`          | Force the main window to show, overriding `start_hidden`   |
 | `--no-tray`              | Launch without system tray (closing window quits the app)  |
 | `--debug`                | Enable debug mode with verbose (Trace) logging             |
 

@@ -135,6 +135,23 @@ fn create_audio_recorder(
             move |levels| {
                 utils::emit_levels(&app_handle, &levels);
             }
+        })
+        .with_monitor_callback({
+            // Continuously forward 16 kHz frames to the wake-word listener.
+            // The listener ignores frames unless it is enabled, so this is a
+            // no-op when the feature is off.
+            let app_handle = app_handle.clone();
+            move |frame| {
+                if let Some(ww) = app_handle.try_state::<Arc<crate::wake_word::WakeWordListener>>()
+                {
+                    ww.feed(frame);
+                }
+                if let Some(lt) =
+                    app_handle.try_state::<Arc<crate::live_transcription::LiveTranscriber>>()
+                {
+                    lt.feed(frame);
+                }
+            }
         });
 
     Ok(recorder)

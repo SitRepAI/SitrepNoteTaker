@@ -1,15 +1,67 @@
-.recording-overlay {
-  height: 36px;
-  width: 172px;
-  display: grid;
-  grid-template-columns: auto 1fr auto;
+.overlay-root {
+  width: 448px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  padding: 6px;
-  background: #000000cc;
-  border-radius: 18px;
+  gap: 8px;
   opacity: 0;
   transition: opacity 300ms ease-out;
   box-sizing: border-box;
+}
+
+.overlay-root.fade-in {
+  opacity: 1;
+}
+
+/* Bottom-anchored: pill sits at the screen edge, caption grows upward above it. */
+.overlay-root.pos-bottom {
+  justify-content: flex-end;
+}
+
+/* Top-anchored: pill sits at the screen edge, caption grows downward below it. */
+.overlay-root.pos-top {
+  justify-content: flex-start;
+}
+
+.recording-overlay {
+  flex-shrink: 0;
+  height: 90px;
+  width: 448px;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  padding: 14px 20px;
+  gap: 12px;
+  background: #000000cc;
+  border-radius: 45px;
+  box-sizing: border-box;
+}
+
+.overlay-caption {
+  /* Transparent to OS hit-testing so the caption never steals clicks; the
+     pill and cancel button keep their own pointer events. */
+  pointer-events: none;
+  max-width: 448px;
+  width: fit-content;
+  padding: 9px 18px;
+  background: #000000bf;
+  border-radius: 18px;
+  box-sizing: border-box;
+}
+
+.overlay-caption-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #ffffff;
+  font-size: 16px;
+  line-height: 1.3;
+  text-align: center;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
 .overlay-left {
@@ -33,28 +85,24 @@
   display: flex;
   align-items: end;
   justify-content: center;
-  gap: 3px;
+  gap: 7px;
   padding-bottom: 0px;
-  height: 24px;
+  height: 62px;
   overflow: hidden;
 }
 
 .bar {
-  width: 6px;
+  width: 14px;
   background: #ffe5ee;
-  max-height: 20px;
-  border-radius: 2px;
+  max-height: 54px;
+  border-radius: 4px;
   transition: height 80ms linear;
-  min-height: 4px;
-}
-
-.recording-overlay.fade-in {
-  opacity: 1;
+  min-height: 10px;
 }
 
 .transcribing-text {
   color: white;
-  font-size: 12px;
+  font-size: 28px;
   font-family:
     -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   animation: transcribing-pulse 1.5s infinite ease-in-out;
@@ -71,8 +119,8 @@
 }
 
 .cancel-button {
-  width: 24px;
-  height: 24px;
+  width: 56px;
+  height: 56px;
   border-radius: 50%;
   background: transparent;
   display: flex;

@@ -12,18 +12,22 @@ import "./App.css";
 import AccessibilityPermissions from "./components/AccessibilityPermissions";
 import Footer from "./components/footer";
 import Onboarding, { AccessibilityOnboarding } from "./components/onboarding";
+import { ProfileGate } from "./components/profile/ProfileGate";
 import { Sidebar, SidebarSection, SECTIONS_CONFIG } from "./components/Sidebar";
 import { useSettings } from "./hooks/useSettings";
 import { useSettingsStore } from "./stores/settingsStore";
 import { commands } from "@/bindings";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
 
-type OnboardingStep = "accessibility" | "model" | "done";
+type OnboardingStep = "accessibility" | "model" | "profiles" | "done";
 
-const renderSettingsContent = (section: SidebarSection) => {
+const renderSettingsContent = (
+  section: SidebarSection,
+  onNavigate: (section: string) => void,
+) => {
   const ActiveComponent =
     SECTIONS_CONFIG[section]?.component || SECTIONS_CONFIG.general.component;
-  return <ActiveComponent />;
+  return <ActiveComponent onNavigate={onNavigate} />;
 };
 
 function App() {
@@ -34,8 +38,7 @@ function App() {
   // Track if this is a returning user who just needs to grant permissions
   // (vs a new user who needs full onboarding including model selection)
   const [isReturningUser, setIsReturningUser] = useState(false);
-  const [currentSection, setCurrentSection] =
-    useState<SidebarSection>("general");
+  const [currentSection, setCurrentSection] = useState<SidebarSection>("home");
   const { settings, updateSetting } = useSettings();
   const direction = getLanguageDirection(i18n.language);
   const refreshAudioDevices = useSettingsStore(
@@ -211,7 +214,7 @@ function App() {
           }
         }
 
-        setOnboardingStep("done");
+        setOnboardingStep("profiles");
       } else {
         // New user - start full onboarding
         setIsReturningUser(false);
@@ -224,13 +227,17 @@ function App() {
   };
 
   const handleAccessibilityComplete = () => {
-    // Returning users already have models, skip to main app
-    // New users need to select a model
-    setOnboardingStep(isReturningUser ? "done" : "model");
+    // Returning users already have models; pick a profile before the app.
+    // New users need to select a model first.
+    setOnboardingStep(isReturningUser ? "profiles" : "model");
   };
 
   const handleModelSelected = () => {
-    // Transition to main app - user has started a download
+    // New users continue to the profile step before entering the app.
+    setOnboardingStep("profiles");
+  };
+
+  const handleProfileComplete = () => {
     setOnboardingStep("done");
   };
 
@@ -245,6 +252,10 @@ function App() {
 
   if (onboardingStep === "model") {
     return <Onboarding onModelSelected={handleModelSelected} />;
+  }
+
+  if (onboardingStep === "profiles") {
+    return <ProfileGate onComplete={handleProfileComplete} />;
   }
 
   return (
@@ -275,7 +286,9 @@ function App() {
           <div className="flex-1 overflow-y-auto">
             <div className="flex flex-col items-center p-4 gap-4">
               <AccessibilityPermissions />
-              {renderSettingsContent(currentSection)}
+              {renderSettingsContent(currentSection, (s) =>
+                setCurrentSection(s as SidebarSection),
+              )}
             </div>
           </div>
         </div>

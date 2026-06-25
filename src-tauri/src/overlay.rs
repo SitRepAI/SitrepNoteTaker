@@ -1,6 +1,7 @@
 use crate::input;
 use crate::settings;
 use crate::settings::OverlayPosition;
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 #[cfg(not(target_os = "macos"))]
@@ -31,8 +32,21 @@ tauri_panel! {
     })
 }
 
-const OVERLAY_WIDTH: f64 = 172.0;
-const OVERLAY_HEIGHT: f64 = 36.0;
+const OVERLAY_WIDTH: f64 = 448.0;
+const OVERLAY_HEIGHT: f64 = 90.0;
+/// Taller overlay used when live caption previews are enabled, leaving room for
+/// the caption text to sit next to the recording pill.
+const OVERLAY_EXPANDED_HEIGHT: f64 = 190.0;
+
+/// The overlay height for the current settings: expanded when live captions are
+/// enabled (so the caption text has room), otherwise the compact pill height.
+fn overlay_height(app_handle: &AppHandle) -> f64 {
+    if settings::get_settings(app_handle).live_transcription_enabled {
+        OVERLAY_EXPANDED_HEIGHT
+    } else {
+        OVERLAY_HEIGHT
+    }
+}
 
 #[cfg(target_os = "macos")]
 const OVERLAY_TOP_OFFSET: f64 = 46.0;
@@ -200,7 +214,11 @@ fn is_mouse_within_monitor(
 /// We must use LogicalPosition (not PhysicalPosition) because Tauri/tao
 /// converts PhysicalPosition using the scale factor of the monitor the window
 /// is *currently* on, which is wrong when moving cross-monitor.
-fn calculate_overlay_position(app_handle: &AppHandle) -> Option<(f64, f64)> {
+///
+/// `height` is the current overlay window height; a taller (expanded) overlay
+/// keeps its screen-edge side fixed and grows toward the screen interior:
+/// bottom-anchored overlays grow upward, top-anchored grow downward.
+fn calculate_overlay_position(app_handle: &AppHandle, height: f64) -> Option<(f64, f64)> {
     let monitor = get_monitor_with_cursor(app_handle)?;
     let scale = monitor.scale_factor();
     let monitor_x = monitor.position().x as f64 / scale;
@@ -214,7 +232,7 @@ fn calculate_overlay_position(app_handle: &AppHandle) -> Option<(f64, f64)> {
     let y = match settings.overlay_position {
         OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
         OverlayPosition::Bottom | OverlayPosition::None => {
-            monitor_y + monitor_height - OVERLAY_HEIGHT - OVERLAY_BOTTOM_OFFSET
+            monitor_y + monitor_height - height - OVERLAY_BOTTOM_OFFSET
         }
     };
 
@@ -228,7 +246,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     // for Layer Shell as we use anchors. On other platforms, we require a monitor.
     #[cfg(not(target_os = "linux"))]
     {
-        let position = calculate_overlay_position(app_handle);
+        let position = calculate_overlay_position(app_handle, overlay_height(app_handle));
         if position.is_none() {
             debug!("Failed to determine overlay position, not creating overlay window");
             return;
@@ -244,7 +262,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     )
     .title("Recording")
     .resizable(false)
-    .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
+    .inner_size(OVERLAY_WIDTH, overlay_height(app_handle))
     .shadow(false)
     .maximizable(false)
     .minimizable(false)
@@ -285,7 +303,8 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 /// Creates the recording overlay panel and keeps it hidden by default (macOS)
 #[cfg(target_os = "macos")]
 pub fn create_recording_overlay(app_handle: &AppHandle) {
-    if let Some((x, y)) = calculate_overlay_position(app_handle) {
+    let height = overlay_height(app_handle);
+    if let Some((x, y)) = calculate_overlay_position(app_handle, height) {
         // PanelBuilder creates a Tauri window then converts it to NSPanel.
         // The window remains registered, so get_webview_window() still works.
         match PanelBuilder::<_, RecordingOverlayPanel>::new(app_handle, "recording_overlay")
@@ -295,7 +314,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
             .level(PanelLevel::Status)
             .size(tauri::Size::Logical(tauri::LogicalSize {
                 width: OVERLAY_WIDTH,
-                height: OVERLAY_HEIGHT,
+                height,
             }))
             .has_shadow(false)
             .transparent(true)
@@ -354,6 +373,55 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "processing");
 }
 
+const MEETING_OVERLAY_WIDTH: f64 = 230.0;
+const MEETING_OVERLAY_HEIGHT: f64 = 60.0;
+const MEETING_OVERLAY_MARGIN: f64 = 16.0;
+
+/// Position the small meeting badge in the user's chosen screen corner.
+fn calculate_meeting_overlay_position(app_handle: &AppHandle) -> Option<(f64, f64)> {
+    use crate::settings::MeetingOverlayCorner as Corner;
+    let monitor = get_monitor_with_cursor(app_handle)?;
+    let scale = monitor.scale_factor();
+    let mx = monitor.position().x as f64 / scale;
+    let my = monitor.position().y as f64 / scale;
+    let mw = monitor.size().width as f64 / scale;
+    let mh = monitor.size().height as f64 / scale;
+
+    let m = MEETING_OVERLAY_MARGIN;
+    let left = mx + m;
+    let right = mx + mw - MEETING_OVERLAY_WIDTH - m;
+    let top = my + OVERLAY_TOP_OFFSET;
+    let bottom = my + mh - MEETING_OVERLAY_HEIGHT - m;
+
+    let (x, y) = match settings::get_settings(app_handle).meeting_overlay_corner {
+        Corner::TopLeft => (left, top),
+        Corner::TopRight => (right, top),
+        Corner::BottomLeft => (left, bottom),
+        Corner::BottomRight => (right, bottom),
+    };
+    Some((x, y))
+}
+
+/// Shows the floating meeting indicator (globe badge + stop button) in the
+/// configured corner. Unlike the dictation halo, this ignores `overlay_position`
+/// and is sized as a small badge.
+pub fn show_meeting_overlay(app_handle: &AppHandle) {
+    if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+        let _ = overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize {
+            width: MEETING_OVERLAY_WIDTH,
+            height: MEETING_OVERLAY_HEIGHT,
+        }));
+        if let Some((x, y)) = calculate_meeting_overlay_position(app_handle) {
+            let _ = overlay_window
+                .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
+        }
+        let _ = overlay_window.show();
+        #[cfg(target_os = "windows")]
+        force_overlay_topmost(&overlay_window);
+        let _ = overlay_window.emit("show-overlay", "meeting");
+    }
+}
+
 /// Updates the overlay window position based on current settings
 pub fn update_overlay_position(app_handle: &AppHandle) {
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -362,7 +430,13 @@ pub fn update_overlay_position(app_handle: &AppHandle) {
             update_gtk_layer_shell_anchors(&overlay_window);
         }
 
-        if let Some((x, y)) = calculate_overlay_position(app_handle) {
+        let height = overlay_height(app_handle);
+        let _ = overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize {
+            width: OVERLAY_WIDTH,
+            height,
+        }));
+
+        if let Some((x, y)) = calculate_overlay_position(app_handle, height) {
             let _ = overlay_window
                 .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
         }
@@ -373,6 +447,9 @@ pub fn update_overlay_position(app_handle: &AppHandle) {
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
+    if let Some(lt) = app_handle.try_state::<Arc<crate::live_transcription::LiveTranscriber>>() {
+        lt.clear_caption();
+    }
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
         // Emit event to trigger fade-out animation
         let _ = overlay_window.emit("hide-overlay", ());
@@ -381,6 +458,12 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let _ = window_clone.hide();
+            // Reset to the compact height once hidden so the next show starts
+            // from a known size (re-expanded by update_overlay_position if needed).
+            let _ = window_clone.set_size(tauri::Size::Logical(tauri::LogicalSize {
+                width: OVERLAY_WIDTH,
+                height: OVERLAY_HEIGHT,
+            }));
         });
     }
 }

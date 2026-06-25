@@ -32,6 +32,12 @@ static MIGRATIONS: &[M] = &[
     M::up("ALTER TABLE transcription_history ADD COLUMN post_process_prompt TEXT;"),
     M::up("ALTER TABLE transcription_history ADD COLUMN post_process_requested BOOLEAN NOT NULL DEFAULT 0;"),
     M::up("ALTER TABLE transcription_history ADD COLUMN tasks_json TEXT;"),
+    // AI-generated summary for wake-word "note" recordings. NULL for plain
+    // dictation entries, so a non-NULL summary marks an entry as a note.
+    M::up("ALTER TABLE transcription_history ADD COLUMN summary TEXT;"),
+    // Per-profile isolation: entries belong to a profile. Existing rows default
+    // to 'default' (the id the first created profile also uses).
+    M::up("ALTER TABLE transcription_history ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default';"),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -67,6 +73,9 @@ pub struct HistoryEntry {
     /// JSON-serialized `Vec<TaskItem>` of tasks extracted from this transcript,
     /// or `None` if tasks have not been generated yet.
     pub tasks_json: Option<String>,
+    /// AI-generated summary for wake-word "note" recordings. `None` for plain
+    /// dictation entries — a present summary marks this entry as a note.
+    pub summary: Option<String>,
 }
 
 pub struct HistoryManager {
@@ -200,6 +209,14 @@ impl HistoryManager {
         Ok(Connection::open(&self.db_path)?)
     }
 
+    /// The active profile id (notes are scoped to it). Defaults to "default"
+    /// when no profile has been selected yet.
+    fn current_profile_id(&self) -> String {
+        crate::settings::get_settings(&self.app_handle)
+            .current_profile_id
+            .unwrap_or_else(|| "default".to_string())
+    }
+
     fn map_history_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         Ok(HistoryEntry {
             id: row.get("id")?,
@@ -212,6 +229,7 @@ impl HistoryManager {
             post_process_prompt: row.get("post_process_prompt")?,
             post_process_requested: row.get("post_process_requested")?,
             tasks_json: row.get("tasks_json")?,
+            summary: row.get("summary")?,
         })
     }
 
@@ -232,6 +250,7 @@ impl HistoryManager {
         let timestamp = Utc::now().timestamp();
         let title = self.format_timestamp_title(timestamp);
 
+        let profile_id = self.current_profile_id();
         let conn = self.get_connection()?;
         conn.execute(
             "INSERT INTO transcription_history (
@@ -242,8 +261,9 @@ impl HistoryManager {
                 transcription_text,
                 post_processed_text,
                 post_process_prompt,
-                post_process_requested
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                post_process_requested,
+                profile_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 &file_name,
                 timestamp,
@@ -253,6 +273,7 @@ impl HistoryManager {
                 &post_processed_text,
                 &post_process_prompt,
                 post_process_requested,
+                &profile_id,
             ],
         )?;
 
@@ -267,6 +288,7 @@ impl HistoryManager {
             post_process_prompt,
             post_process_requested,
             tasks_json: None,
+            summary: None,
         };
 
         debug!("Saved history entry with id {}", entry.id);
@@ -314,7 +336,7 @@ impl HistoryManager {
 
         let entry = conn
             .query_row(
-                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json
+                "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json, summary
                  FROM transcription_history WHERE id = ?1",
                 params![id],
                 Self::map_history_entry,
@@ -347,7 +369,38 @@ impl HistoryManager {
         }
 
         let entry = conn.query_row(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json, summary
+             FROM transcription_history WHERE id = ?1",
+            params![id],
+            Self::map_history_entry,
+        )?;
+
+        if let Err(e) = (HistoryUpdatePayload::Updated {
+            entry: entry.clone(),
+        })
+        .emit(&self.app_handle)
+        {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+
+        Ok(entry)
+    }
+
+    /// Persist the AI-generated summary for a history entry (marking it as a
+    /// note) and emit an `Updated` event so an open view refreshes.
+    pub fn set_entry_summary(&self, id: i64, summary: Option<String>) -> Result<HistoryEntry> {
+        let conn = self.get_connection()?;
+        let updated = conn.execute(
+            "UPDATE transcription_history SET summary = ?1 WHERE id = ?2",
+            params![summary, id],
+        )?;
+
+        if updated == 0 {
+            return Err(anyhow!("History entry {} not found", id));
+        }
+
+        let entry = conn.query_row(
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json, summary
              FROM transcription_history WHERE id = ?1",
             params![id],
             Self::map_history_entry,
@@ -491,43 +544,49 @@ impl HistoryManager {
     ) -> Result<PaginatedHistory> {
         let conn = self.get_connection()?;
         let limit = limit.map(|l| l.min(100));
+        let profile_id = self.current_profile_id();
 
         let mut entries: Vec<HistoryEntry> = match (cursor, limit) {
             (Some(cursor_id), Some(lim)) => {
                 let fetch_count = (lim + 1) as i64;
                 let mut stmt = conn.prepare(
-                    "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json
+                    "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json, summary
                      FROM transcription_history
-                     WHERE id < ?1
+                     WHERE id < ?1 AND profile_id = ?2
                      ORDER BY id DESC
-                     LIMIT ?2",
+                     LIMIT ?3",
                 )?;
                 let result = stmt
-                    .query_map(params![cursor_id, fetch_count], Self::map_history_entry)?
+                    .query_map(
+                        params![cursor_id, profile_id, fetch_count],
+                        Self::map_history_entry,
+                    )?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 result
             }
             (None, Some(lim)) => {
                 let fetch_count = (lim + 1) as i64;
                 let mut stmt = conn.prepare(
-                    "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json
+                    "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json, summary
                      FROM transcription_history
+                     WHERE profile_id = ?1
                      ORDER BY id DESC
-                     LIMIT ?1",
+                     LIMIT ?2",
                 )?;
                 let result = stmt
-                    .query_map(params![fetch_count], Self::map_history_entry)?
+                    .query_map(params![profile_id, fetch_count], Self::map_history_entry)?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 result
             }
             (_, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json
+                    "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json, summary
                      FROM transcription_history
+                     WHERE profile_id = ?1
                      ORDER BY id DESC",
                 )?;
                 let result = stmt
-                    .query_map([], Self::map_history_entry)?
+                    .query_map(params![profile_id], Self::map_history_entry)?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 result
             }
@@ -538,6 +597,65 @@ impl HistoryManager {
             entries.pop();
         }
 
+        Ok(PaginatedHistory { entries, has_more })
+    }
+
+    /// Like `get_history_entries` but only "notes" (entries that have an AI
+    /// summary), scoped to the active profile. Cursor pagination by id.
+    pub async fn get_notes(
+        &self,
+        cursor: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<PaginatedHistory> {
+        let conn = self.get_connection()?;
+        let limit = limit.map(|l| l.min(100));
+        let profile_id = self.current_profile_id();
+        const COLS: &str = "id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested, tasks_json, summary";
+        const NOTE_FILTER: &str = "summary IS NOT NULL AND summary != '' AND profile_id = ?1";
+
+        let mut entries: Vec<HistoryEntry> = match (cursor, limit) {
+            (Some(cursor_id), Some(lim)) => {
+                let sql = format!(
+                    "SELECT {COLS} FROM transcription_history WHERE {NOTE_FILTER} AND id < ?2 ORDER BY id DESC LIMIT ?3"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let result = stmt
+                    .query_map(
+                        params![profile_id, cursor_id, (lim + 1) as i64],
+                        Self::map_history_entry,
+                    )?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                result
+            }
+            (None, Some(lim)) => {
+                let sql = format!(
+                    "SELECT {COLS} FROM transcription_history WHERE {NOTE_FILTER} ORDER BY id DESC LIMIT ?2"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let result = stmt
+                    .query_map(
+                        params![profile_id, (lim + 1) as i64],
+                        Self::map_history_entry,
+                    )?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                result
+            }
+            (_, None) => {
+                let sql = format!(
+                    "SELECT {COLS} FROM transcription_history WHERE {NOTE_FILTER} ORDER BY id DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let result = stmt
+                    .query_map(params![profile_id], Self::map_history_entry)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                result
+            }
+        };
+
+        let has_more = limit.is_some_and(|lim| entries.len() > lim);
+        if has_more {
+            entries.pop();
+        }
         Ok(PaginatedHistory { entries, has_more })
     }
 
@@ -554,7 +672,8 @@ impl HistoryManager {
                 post_processed_text,
                 post_process_prompt,
                 post_process_requested,
-                tasks_json
+                tasks_json,
+                summary
              FROM transcription_history
              ORDER BY timestamp DESC
              LIMIT 1",
@@ -582,7 +701,8 @@ impl HistoryManager {
                 post_processed_text,
                 post_process_prompt,
                 post_process_requested,
-                tasks_json
+                tasks_json,
+                summary
              FROM transcription_history
              WHERE transcription_text != ''
              ORDER BY timestamp DESC
@@ -637,7 +757,8 @@ impl HistoryManager {
                 post_processed_text,
                 post_process_prompt,
                 post_process_requested,
-                tasks_json
+                tasks_json,
+                summary
              FROM transcription_history
              WHERE id = ?1",
         )?;

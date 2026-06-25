@@ -76,6 +76,12 @@ pub struct DownloadProgress {
     pub percentage: f64,
 }
 
+/// Result of a single download attempt (one network try).
+enum DownloadOutcome {
+    Completed,
+    Cancelled,
+}
+
 /// RAII guard that cleans up download state (`is_downloading` flag and cancel flag)
 /// when dropped, unless explicitly disarmed. This ensures consistent cleanup on
 /// every error path without requiring manual cleanup at each `?` or `return Err`.
@@ -1175,6 +1181,137 @@ impl ModelManager {
         Ok(format!("{:x}", hasher.finalize()))
     }
 
+    /// Stream the model to its `.partial` file once, resuming from whatever is
+    /// already on disk. Returns `Completed` when the full file is present,
+    /// `Cancelled` if the user cancelled. Transient failures (send error, broken
+    /// stream, stall, or a short/incomplete body) return `Err` so the caller can
+    /// back off and retry — the `.partial` is left in place for the next resume.
+    async fn download_attempt(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        partial_path: &std::path::Path,
+        model_id: &str,
+        cancel_flag: &AtomicBool,
+    ) -> Result<DownloadOutcome> {
+        let mut resume_from = if partial_path.exists() {
+            partial_path.metadata()?.len()
+        } else {
+            0
+        };
+
+        let mut request = client.get(url);
+        if resume_from > 0 {
+            request = request.header("Range", format!("bytes={}-", resume_from));
+        }
+        let mut response = request.send().await?;
+
+        // Server ignored Range (200 not 206): restart fresh to avoid appending
+        // a full body onto the partial file.
+        if resume_from > 0 && response.status() == reqwest::StatusCode::OK {
+            warn!(
+                "Server doesn't support range requests for model {}, restarting download",
+                model_id
+            );
+            drop(response);
+            let _ = fs::remove_file(partial_path);
+            resume_from = 0;
+            response = client.get(url).send().await?;
+        }
+
+        if !response.status().is_success()
+            && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+        {
+            return Err(anyhow::anyhow!(
+                "Failed to download model: HTTP {}",
+                response.status()
+            ));
+        }
+
+        let total_size = if resume_from > 0 {
+            resume_from + response.content_length().unwrap_or(0)
+        } else {
+            response.content_length().unwrap_or(0)
+        };
+
+        let mut downloaded = resume_from;
+        let mut stream = response.bytes_stream();
+
+        let mut file = if resume_from > 0 {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(partial_path)?
+        } else {
+            std::fs::File::create(partial_path)?
+        };
+
+        let emit_progress = |downloaded: u64| {
+            let progress = DownloadProgress {
+                model_id: model_id.to_string(),
+                downloaded,
+                total: total_size,
+                percentage: if total_size > 0 {
+                    (downloaded as f64 / total_size as f64) * 100.0
+                } else {
+                    0.0
+                },
+            };
+            let _ = self.app_handle.emit("model-download-progress", &progress);
+        };
+        emit_progress(downloaded);
+
+        // Throttle progress events to ~10/sec.
+        let mut last_emit = Instant::now();
+        let throttle_duration = Duration::from_millis(100);
+        // Treat a long gap with no bytes as a stall so the caller retries.
+        const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+        loop {
+            let next = tokio::time::timeout(STALL_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "download stalled (no data for {}s)",
+                        STALL_TIMEOUT.as_secs()
+                    )
+                })?;
+            let Some(chunk) = next else { break };
+
+            if cancel_flag.load(Ordering::Relaxed) {
+                drop(file);
+                return Ok(DownloadOutcome::Cancelled);
+            }
+
+            let chunk = chunk?;
+            file.write_all(&chunk)?;
+            downloaded += chunk.len() as u64;
+
+            if last_emit.elapsed() >= throttle_duration {
+                emit_progress(downloaded);
+                last_emit = Instant::now();
+            }
+        }
+
+        emit_progress(downloaded);
+        file.flush()?;
+        drop(file);
+
+        // Server closed early — keep the partial and let the caller retry-resume.
+        if total_size > 0 {
+            let actual_size = partial_path.metadata()?.len();
+            if actual_size != total_size {
+                return Err(anyhow::anyhow!(
+                    "Download incomplete: expected {} bytes, got {} bytes",
+                    total_size,
+                    actual_size
+                ));
+            }
+        }
+
+        Ok(DownloadOutcome::Completed)
+    }
+
     pub async fn download_model(&self, model_id: &str) -> Result<()> {
         let model_info = {
             let models = self.available_models.lock().unwrap();
@@ -1202,15 +1339,17 @@ impl ModelManager {
             return Ok(());
         }
 
-        // Check if we have a partial download to resume
-        let mut resume_from = if partial_path.exists() {
-            let size = partial_path.metadata()?.len();
-            info!("Resuming download of model {} from byte {}", model_id, size);
-            size
+        // Log whether we're resuming (the attempt loop below recomputes the
+        // resume offset from the .partial file on each try).
+        if partial_path.exists() {
+            info!(
+                "Resuming download of model {} from byte {}",
+                model_id,
+                partial_path.metadata()?.len()
+            );
         } else {
             info!("Starting fresh download of model {} from {}", model_id, url);
-            0
-        };
+        }
 
         // Mark as downloading
         {
@@ -1236,147 +1375,45 @@ impl ModelManager {
             disarmed: false,
         };
 
-        // Create HTTP client with range request for resuming
-        let client = reqwest::Client::new();
-        let mut request = client.get(&url);
+        // Configured HTTP client: a bounded connect time, an explicit User-Agent,
+        // and rustls TLS for reliable cross-platform connections to the HF CDN.
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .user_agent(concat!("SitRep/", env!("CARGO_PKG_VERSION")))
+            .use_rustls_tls()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
 
-        if resume_from > 0 {
-            request = request.header("Range", format!("bytes={}-", resume_from));
-        }
-
-        let mut response = request.send().await?;
-
-        // If we tried to resume but server returned 200 (not 206 Partial Content),
-        // the server doesn't support range requests. Delete partial file and restart
-        // fresh to avoid file corruption (appending full file to partial).
-        if resume_from > 0 && response.status() == reqwest::StatusCode::OK {
-            warn!(
-                "Server doesn't support range requests for model {}, restarting download",
-                model_id
-            );
-            drop(response);
-            let _ = fs::remove_file(&partial_path);
-
-            // Reset resume_from since we're starting fresh
-            resume_from = 0;
-
-            // Restart download without range header
-            response = client.get(&url).send().await?;
-        }
-
-        // Check for success or partial content status
-        if !response.status().is_success()
-            && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-        {
-            return Err(anyhow::anyhow!(
-                "Failed to download model: HTTP {}",
-                response.status()
-            ));
-        }
-
-        let total_size = if resume_from > 0 {
-            // For resumed downloads, add the resume point to content length
-            resume_from + response.content_length().unwrap_or(0)
-        } else {
-            response.content_length().unwrap_or(0)
-        };
-
-        let mut downloaded = resume_from;
-        let mut stream = response.bytes_stream();
-
-        // Open file for appending if resuming, or create new if starting fresh
-        let mut file = if resume_from > 0 {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&partial_path)?
-        } else {
-            std::fs::File::create(&partial_path)?
-        };
-
-        // Emit initial progress
-        let initial_progress = DownloadProgress {
-            model_id: model_id.to_string(),
-            downloaded,
-            total: total_size,
-            percentage: if total_size > 0 {
-                (downloaded as f64 / total_size as f64) * 100.0
-            } else {
-                0.0
-            },
-        };
-        let _ = self
-            .app_handle
-            .emit("model-download-progress", &initial_progress);
-
-        // Throttle progress events to max 10/sec (100ms intervals)
-        let mut last_emit = Instant::now();
-        let throttle_duration = Duration::from_millis(100);
-
-        // Download with progress
-        while let Some(chunk) = stream.next().await {
-            // Check if download was cancelled
-            if cancel_flag.load(Ordering::Relaxed) {
-                drop(file);
-                info!("Download cancelled for: {}", model_id);
-                // Keep partial file for resume functionality.
-                // Guard handles is_downloading + cancel_flags cleanup on drop.
-                return Ok(());
-            }
-
-            let chunk = chunk?;
-
-            file.write_all(&chunk)?;
-            downloaded += chunk.len() as u64;
-
-            let percentage = if total_size > 0 {
-                (downloaded as f64 / total_size as f64) * 100.0
-            } else {
-                0.0
-            };
-
-            // Emit progress event (throttled to avoid UI freeze)
-            if last_emit.elapsed() >= throttle_duration {
-                let progress = DownloadProgress {
-                    model_id: model_id.to_string(),
-                    downloaded,
-                    total: total_size,
-                    percentage,
-                };
-                let _ = self.app_handle.emit("model-download-progress", &progress);
-                last_emit = Instant::now();
-            }
-        }
-
-        // Emit final progress to ensure 100% is shown
-        let final_progress = DownloadProgress {
-            model_id: model_id.to_string(),
-            downloaded,
-            total: total_size,
-            percentage: if total_size > 0 {
-                (downloaded as f64 / total_size as f64) * 100.0
-            } else {
-                100.0
-            },
-        };
-        let _ = self
-            .app_handle
-            .emit("model-download-progress", &final_progress);
-
-        file.flush()?;
-        drop(file); // Ensure file is closed before moving
-
-        // Verify downloaded file size matches expected size
-        if total_size > 0 {
-            let actual_size = partial_path.metadata()?.len();
-            if actual_size != total_size {
-                // Download is incomplete/corrupted - delete partial and return error
-                let _ = fs::remove_file(&partial_path);
-                return Err(anyhow::anyhow!(
-                    "Download incomplete: expected {} bytes, got {} bytes",
-                    total_size,
-                    actual_size
-                ));
+        // Retry-with-resume: a transient connection blip during a multi-GB
+        // download should not lose progress. Each attempt resumes from the
+        // current `.partial` size via a Range request (handled in the helper).
+        const MAX_ATTEMPTS: u32 = 5;
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match self
+                .download_attempt(&client, &url, &partial_path, model_id, &cancel_flag)
+                .await
+            {
+                Ok(DownloadOutcome::Cancelled) => {
+                    info!("Download cancelled for: {}", model_id);
+                    // Guard handles is_downloading + cancel_flags cleanup on drop;
+                    // keep the partial file for a future resume.
+                    return Ok(());
+                }
+                Ok(DownloadOutcome::Completed) => break,
+                Err(e) => {
+                    if attempt >= MAX_ATTEMPTS || cancel_flag.load(Ordering::Relaxed) {
+                        return Err(e);
+                    }
+                    // Exponential backoff: 1, 2, 4, 8, 16s.
+                    let backoff = Duration::from_secs(1u64 << (attempt - 1).min(4));
+                    warn!(
+                        "Download attempt {}/{} for {} failed: {} — retrying in {:?}",
+                        attempt, MAX_ATTEMPTS, model_id, e, backoff
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
             }
         }
 

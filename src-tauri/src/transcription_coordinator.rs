@@ -1,6 +1,7 @@
 use crate::actions::ACTION_MAP;
 use crate::managers::audio::AudioRecordingManager;
 use log::{debug, error, warn};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -35,6 +36,8 @@ enum Stage {
 /// the async transcribe-paste pipeline.
 pub struct TranscriptionCoordinator {
     tx: Sender<Command>,
+    /// True only while the pipeline is fully idle (not recording or processing).
+    pipeline_idle: Arc<AtomicBool>,
 }
 
 pub fn is_transcribe_binding(id: &str) -> bool {
@@ -44,6 +47,8 @@ pub fn is_transcribe_binding(id: &str) -> bool {
 impl TranscriptionCoordinator {
     pub fn new(app: AppHandle) -> Self {
         let (tx, rx) = mpsc::channel();
+        let pipeline_idle = Arc::new(AtomicBool::new(true));
+        let pipeline_idle_thread = pipeline_idle.clone();
 
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -71,19 +76,59 @@ impl TranscriptionCoordinator {
 
                             if push_to_talk {
                                 if is_pressed && matches!(stage, Stage::Idle) {
-                                    start(&app, &mut stage, &binding_id, &hotkey_string);
+                                    start(
+                                        &app,
+                                        &mut stage,
+                                        &pipeline_idle_thread,
+                                        &binding_id,
+                                        &hotkey_string,
+                                    );
                                 } else if !is_pressed
                                     && matches!(&stage, Stage::Recording(id) if id == &binding_id)
                                 {
-                                    stop(&app, &mut stage, &binding_id, &hotkey_string);
+                                    stop(
+                                        &app,
+                                        &mut stage,
+                                        &pipeline_idle_thread,
+                                        &binding_id,
+                                        &hotkey_string,
+                                    );
                                 }
                             } else if is_pressed {
                                 match &stage {
                                     Stage::Idle => {
-                                        start(&app, &mut stage, &binding_id, &hotkey_string);
+                                        // Recover from coordinator/audio desync: a wake-word
+                                        // stop can arrive while we still think we're idle but
+                                        // the mic is already recording.
+                                        if is_recording(&app) {
+                                            debug!(
+                                                "Coordinator resync: idle but recording, treating press as stop"
+                                            );
+                                            stop(
+                                                &app,
+                                                &mut stage,
+                                                &pipeline_idle_thread,
+                                                &binding_id,
+                                                &hotkey_string,
+                                            );
+                                        } else {
+                                            start(
+                                                &app,
+                                                &mut stage,
+                                                &pipeline_idle_thread,
+                                                &binding_id,
+                                                &hotkey_string,
+                                            );
+                                        }
                                     }
                                     Stage::Recording(id) if id == &binding_id => {
-                                        stop(&app, &mut stage, &binding_id, &hotkey_string);
+                                        stop(
+                                            &app,
+                                            &mut stage,
+                                            &pipeline_idle_thread,
+                                            &binding_id,
+                                            &hotkey_string,
+                                        );
                                     }
                                     _ => {
                                         debug!("Ignoring press for '{binding_id}': pipeline busy")
@@ -94,15 +139,15 @@ impl TranscriptionCoordinator {
                         Command::Cancel {
                             recording_was_active,
                         } => {
-                            // Don't reset during processing — wait for the pipeline to finish.
-                            if !matches!(stage, Stage::Processing)
-                                && (recording_was_active || matches!(stage, Stage::Recording(_)))
-                            {
-                                stage = Stage::Idle;
-                            }
+                            debug!("Pipeline cancel (recording_was_active={recording_was_active})");
+                            // Always return to idle on cancel so wake-word and shortcuts
+                            // can trigger again immediately.
+                            stage = Stage::Idle;
+                            pipeline_idle_thread.store(true, Ordering::SeqCst);
                         }
                         Command::ProcessingFinished => {
                             stage = Stage::Idle;
+                            pipeline_idle_thread.store(true, Ordering::SeqCst);
                         }
                     }
                 }
@@ -113,7 +158,12 @@ impl TranscriptionCoordinator {
             }
         });
 
-        Self { tx }
+        Self { tx, pipeline_idle }
+    }
+
+    /// Whether the transcribe pipeline is fully idle (safe to start a new session).
+    pub fn is_pipeline_idle(&self) -> bool {
+        self.pipeline_idle.load(Ordering::SeqCst)
     }
 
     /// Send a keyboard/signal input event for a transcribe binding.
@@ -158,27 +208,43 @@ impl TranscriptionCoordinator {
     }
 }
 
-fn start(app: &AppHandle, stage: &mut Stage, binding_id: &str, hotkey_string: &str) {
+fn is_recording(app: &AppHandle) -> bool {
+    app.try_state::<Arc<AudioRecordingManager>>()
+        .map_or(false, |a| a.is_recording())
+}
+
+fn start(
+    app: &AppHandle,
+    stage: &mut Stage,
+    pipeline_idle: &AtomicBool,
+    binding_id: &str,
+    hotkey_string: &str,
+) {
     let Some(action) = ACTION_MAP.get(binding_id) else {
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return;
     };
     action.start(app, binding_id, hotkey_string);
-    if app
-        .try_state::<Arc<AudioRecordingManager>>()
-        .map_or(false, |a| a.is_recording())
-    {
+    if is_recording(app) {
         *stage = Stage::Recording(binding_id.to_string());
+        pipeline_idle.store(false, Ordering::SeqCst);
     } else {
         debug!("Start for '{binding_id}' did not begin recording; staying idle");
     }
 }
 
-fn stop(app: &AppHandle, stage: &mut Stage, binding_id: &str, hotkey_string: &str) {
+fn stop(
+    app: &AppHandle,
+    stage: &mut Stage,
+    pipeline_idle: &AtomicBool,
+    binding_id: &str,
+    hotkey_string: &str,
+) {
     let Some(action) = ACTION_MAP.get(binding_id) else {
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return;
     };
     action.stop(app, binding_id, hotkey_string);
     *stage = Stage::Processing;
+    pipeline_idle.store(false, Ordering::SeqCst);
 }

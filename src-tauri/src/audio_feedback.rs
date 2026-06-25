@@ -65,6 +65,15 @@ pub fn play_feedback_sound_blocking(app: &AppHandle, sound_type: SoundType) {
     }
 }
 
+/// Plays the "start" sound regardless of the `audio_feedback` setting.
+/// Used to confirm a wake-word activation to the user.
+pub fn play_wake_chime(app: &AppHandle) {
+    let settings = settings::get_settings(app);
+    if let Some(path) = resolve_sound_path(app, &settings, SoundType::Start) {
+        play_sound_async(app, path);
+    }
+}
+
 pub fn play_test_sound(app: &AppHandle, sound_type: SoundType) {
     let settings = settings::get_settings(app);
     if let Some(path) = resolve_sound_path(app, &settings, sound_type) {

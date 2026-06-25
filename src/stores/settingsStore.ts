@@ -84,6 +84,12 @@ const settingUpdaters: {
     commands.changeAudioFeedbackVolumeSetting(value as number),
   sound_theme: (value) => commands.changeSoundThemeSetting(value as string),
   start_hidden: (value) => commands.changeStartHiddenSetting(value as boolean),
+  wake_word_enabled: (value) =>
+    commands.changeWakeWordEnabledSetting(value as boolean),
+  wake_word_phrase: (value) =>
+    commands.changeWakeWordPhraseSetting(value as string),
+  live_transcription_enabled: (value) =>
+    commands.changeLiveTranscriptionEnabledSetting(value as boolean),
   autostart_enabled: (value) =>
     commands.changeAutostartSetting(value as boolean),
   update_checks_enabled: (value) =>
@@ -133,7 +139,8 @@ const settingUpdaters: {
     commands.changePostProcessEnabledSetting(value as boolean),
   post_process_selected_prompt_id: (value) =>
     commands.setPostProcessSelectedPrompt(value as string),
-  tasks_enabled: (value) => commands.changeTasksEnabledSetting(value as boolean),
+  tasks_enabled: (value) =>
+    commands.changeTasksEnabledSetting(value as boolean),
   tasks_llm_model_id: (value) =>
     commands.setTasksLlmModel(value as string | null),
   task_selected_prompt_id: (value) =>

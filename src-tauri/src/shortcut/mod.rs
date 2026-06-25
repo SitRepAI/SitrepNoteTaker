@@ -596,6 +596,63 @@ pub fn change_start_hidden_setting(app: AppHandle, enabled: bool) -> Result<(), 
 
 #[tauri::command]
 #[specta::specta]
+pub fn change_wake_word_enabled_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.wake_word_enabled = enabled;
+    settings::write_settings(&app, settings);
+
+    if let Some(ww) = app.try_state::<std::sync::Arc<crate::wake_word::WakeWordListener>>() {
+        ww.set_enabled(enabled);
+    }
+
+    let _ = app.emit(
+        "settings-changed",
+        serde_json::json!({
+            "setting": "wake_word_enabled",
+            "value": enabled
+        }),
+    );
+
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_wake_word_phrase_setting(app: AppHandle, phrase: String) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.wake_word_phrase = phrase;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_live_transcription_enabled_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.live_transcription_enabled = enabled;
+    settings::write_settings(&app, settings);
+
+    if let Some(lt) = app.try_state::<std::sync::Arc<crate::live_transcription::LiveTranscriber>>()
+    {
+        lt.set_enabled(enabled);
+    }
+
+    let _ = app.emit(
+        "settings-changed",
+        serde_json::json!({
+            "setting": "live_transcription_enabled",
+            "value": enabled
+        }),
+    );
+
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn change_autostart_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
     settings.autostart_enabled = enabled;
@@ -1163,6 +1220,45 @@ pub async fn get_available_accelerators() -> crate::managers::transcription::Ava
 pub fn change_tasks_enabled_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
     settings.tasks_enabled = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+/// Set which corner the floating meeting indicator sits in.
+#[tauri::command]
+#[specta::specta]
+pub fn set_meeting_overlay_corner(
+    app: AppHandle,
+    corner: crate::settings::MeetingOverlayCorner,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.meeting_overlay_corner = corner;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+/// Save the user's profile (name, company, teammates) from onboarding or the
+/// Profile settings section. Teammates feed the AI assignee suggestions.
+#[tauri::command]
+#[specta::specta]
+pub fn update_user_profile(
+    app: AppHandle,
+    user_name: String,
+    company: String,
+    teammates: Vec<crate::settings::Teammate>,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.user_name = user_name.clone();
+    settings.company = company.clone();
+    settings.teammates = teammates.clone();
+    // Keep the active profile entry in sync with the working copy.
+    if let Some(id) = settings.current_profile_id.clone() {
+        if let Some(p) = settings.profiles.iter_mut().find(|p| p.id == id) {
+            p.name = user_name;
+            p.company = company;
+            p.teammates = teammates;
+        }
+    }
     settings::write_settings(&app, settings);
     Ok(())
 }
