@@ -7,27 +7,11 @@
 # Setting up a Cachix binary cache would further reduce full-build times.
 
 name: "nix build check"
+# Manual-only: this project does not distribute via Nix, so the ~25-min Nix
+# build no longer runs on every push/PR. Trigger by hand from the Actions tab
+# if Nix packaging ever becomes relevant again.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "flake.nix"
-      - "flake.lock"
-      - ".nix/**"
-      - "bun.lock"
-      - "src-tauri/**"
-      - "src/**"
-      - ".github/workflows/**"
-  pull_request:
-    paths:
-      - "flake.nix"
-      - "flake.lock"
-      - ".nix/**"
-      - "bun.lock"
-      - "src-tauri/**"
-      - "src/**"
-      - ".github/workflows/**"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}

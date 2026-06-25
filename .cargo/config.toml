@@ -1,1 +1,19 @@
 [build]
+
+# whisper-rs-sys (via transcribe-rs) and llama-cpp-sys-2 each statically compile
+# their own copy of ggml/gguf.cpp, so the final link sees duplicate symbols
+# (gguf_*, ggml_*, …). Tell the linker to keep the first definition. Both
+# bundled ggml builds must stay ABI-compatible since they end up sharing one
+# copy at runtime. macOS (ld64) links static archives on-demand and does not
+# hit this, so no flag is needed there.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,--allow-multiple-definition"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,--allow-multiple-definition"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/FORCE:MULTIPLE"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/FORCE:MULTIPLE"]
